@@ -1,0 +1,2670 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::Path;
+
+use anyhow::{Result, anyhow};
+use rusqlite::{Connection, OptionalExtension, params, types::Value};
+use serde::Serialize;
+
+use crate::cli::SymbolKind;
+use crate::db::{get_meta, git_head_commit, git_is_dirty, is_index_stale, normalize_rel_path};
+use crate::format::{TokenBudget, estimate_tokens};
+use crate::slicer::{extract_candidate_macro_idents, slice_proc_code};
+
+pub struct QueryOpts<'a> {
+    pub root: &'a Path,
+    pub json: bool,
+    pub max_tokens: usize,
+    pub fold_macros: &'a [String],
+}
+
+fn escape_like(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+#[derive(Serialize, Clone)]
+pub struct AmbiguousEntry {
+    pub target: String,
+    pub candidates: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct JsonEnvelope<T: Serialize> {
+    truncated: bool,
+    total: usize,
+    shown: usize,
+    items: Vec<T>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    ambiguous: Vec<AmbiguousEntry>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    missing: Vec<String>,
+}
+
+fn pack_json_items<T: Serialize>(items: Vec<T>, max_tokens: usize) -> Result<String> {
+    pack_json_items_with_meta(items, Vec::new(), Vec::new(), max_tokens)
+}
+
+fn pack_json_items_with_meta<T: Serialize>(
+    items: Vec<T>,
+    ambiguous: Vec<AmbiguousEntry>,
+    missing: Vec<String>,
+    max_tokens: usize,
+) -> Result<String> {
+    if max_tokens == 0 {
+        let env = JsonEnvelope {
+            truncated: false,
+            total: items.len(),
+            shown: items.len(),
+            items,
+            ambiguous,
+            missing,
+        };
+        let mut s = serde_json::to_string(&env)?;
+        s.push('\n');
+        return Ok(s);
+    }
+    let total = items.len();
+    let empty_env = JsonEnvelope::<()> {
+        truncated: false,
+        total,
+        shown: total,
+        items: Vec::new(),
+        ambiguous: ambiguous.clone(),
+        missing: missing.clone(),
+    };
+    let overhead = estimate_tokens(&serde_json::to_string(&empty_env)?) + 2;
+    let mut kept = Vec::new();
+    let mut used = overhead;
+    let mut truncated = false;
+    for item in items {
+        let ser = serde_json::to_string(&item)?;
+        let cost = estimate_tokens(&ser) + 1;
+        if !kept.is_empty() && used + cost > max_tokens {
+            truncated = true;
+            break;
+        }
+        used += cost;
+        kept.push(item);
+    }
+    let env = JsonEnvelope {
+        truncated,
+        total,
+        shown: kept.len(),
+        items: kept,
+        ambiguous,
+        missing,
+    };
+    let mut s = serde_json::to_string(&env)?;
+    s.push('\n');
+    Ok(s)
+}
+
+#[derive(Serialize)]
+pub struct IndexStatusJson {
+    pub db: String,
+    pub dme: String,
+    pub stale: bool,
+    pub dirty: bool,
+    pub recorded_head: String,
+    pub current_head: String,
+    pub db_bytes: u64,
+    pub files: u64,
+    pub types: u64,
+    pub procs: u64,
+    pub vars: u64,
+    pub macros: u64,
+    pub refs: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rebuilt: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u128>,
+}
+
+fn display_owner(owner: &str) -> &str {
+    if owner.is_empty() { "(global)" } else { owner }
+}
+
+fn read_source_lines(root: &Path, rel_path: &str) -> Result<Vec<String>> {
+    let full = root.join(rel_path);
+    let bytes = fs::read(&full)?;
+    let text = String::from_utf8_lossy(&bytes);
+    Ok(text
+        .lines()
+        .map(|l| l.trim_end_matches('\r').to_owned())
+        .collect())
+}
+
+pub fn cmd_status(conn: &Connection, opts: &QueryOpts, db_path: &Path) -> Result<String> {
+    let dme_rel = get_meta(conn, "dme_path")?.unwrap_or_default();
+    let dme_abs = opts.root.join(&dme_rel);
+    let stale = is_index_stale(db_path, opts.root, &dme_abs)?;
+    let dirty = git_is_dirty(opts.root).unwrap_or(false);
+    let recorded_head = get_meta(conn, "head_commit")?.unwrap_or_default();
+    let current_head = git_head_commit(opts.root).unwrap_or_default();
+    let parse_u64 = |k: &str| -> Result<u64> {
+        Ok(get_meta(conn, k)?
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0))
+    };
+    let file_count = parse_u64("file_count")?;
+    let type_count = parse_u64("type_count")?;
+    let proc_count = parse_u64("proc_count")?;
+    let var_count = parse_u64("var_count")?;
+    let macro_count = parse_u64("macro_count")?;
+    let ref_count = parse_u64("ref_count")?;
+    let db_bytes = fs::metadata(db_path).map(|m| m.len()).unwrap_or(0);
+
+    if opts.json {
+        let mut s = serde_json::to_string(&IndexStatusJson {
+            db: db_path.display().to_string(),
+            dme: dme_rel,
+            stale,
+            dirty,
+            recorded_head,
+            current_head,
+            db_bytes,
+            files: file_count,
+            types: type_count,
+            procs: proc_count,
+            vars: var_count,
+            macros: macro_count,
+            refs: ref_count,
+            rebuilt: None,
+            elapsed_ms: None,
+        })?;
+        s.push('\n');
+        return Ok(s);
+    }
+
+    Ok(format!(
+        "db: {} ({:.2} MB, stale={}, dirty={})\ndme: {}\nhead: {} (current: {})\ncounts: {} files, {} types, {} procs, {} vars, {} macros, {} refs\n",
+        db_path.display(),
+        db_bytes as f64 / (1024.0 * 1024.0),
+        stale,
+        dirty,
+        dme_rel,
+        if recorded_head.is_empty() {
+            "none"
+        } else {
+            &recorded_head[..recorded_head.len().min(12)]
+        },
+        if current_head.is_empty() {
+            "none"
+        } else {
+            &current_head[..current_head.len().min(12)]
+        },
+        file_count,
+        type_count,
+        proc_count,
+        var_count,
+        macro_count,
+        ref_count
+    ))
+}
+
+#[derive(Serialize)]
+struct FindRow {
+    kind: String,
+    name: String,
+    path: String,
+    file: String,
+    line: Option<i64>,
+}
+
+pub fn cmd_find(
+    conn: &Connection,
+    opts: &QueryOpts,
+    query: &str,
+    kind: Option<SymbolKind>,
+    file_filter: Option<&str>,
+    limit: usize,
+) -> Result<String> {
+    let q_norm = query.trim();
+    if q_norm.is_empty() {
+        return Err(anyhow!("query must not be empty"));
+    }
+    let file_sub = file_filter.map(normalize_rel_path);
+    let file_like = file_sub.as_ref().map(|s| format!("%{}%", escape_like(s)));
+    let kind_str = kind.map(SymbolKind::as_str);
+
+    // Build FTS5 MATCH string using safe alphanumeric tokens, pushing kind into FTS5.
+    let fts_tokens: Vec<String> = q_norm
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("\"{s}\"*"))
+        .collect();
+
+    let mut rows: Vec<FindRow> = Vec::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+
+    if !fts_tokens.is_empty() {
+        let mut fts_query = fts_tokens.join(" ");
+        if let Some(ks) = kind_str {
+            fts_query = format!("kind:\"{ks}\" {fts_query}");
+        }
+        let fts_limit = (limit.saturating_mul(10)).max(300) as i64;
+        if let Some(ref fl) = file_like {
+            let mut stmt = conn.prepare(
+                "SELECT kind, name, path, file FROM symbols_fts
+                 WHERE symbols_fts MATCH ?1 AND file LIKE ?2 ESCAPE '\\'
+                 LIMIT ?3",
+            )?;
+            let iter = stmt.query_map(params![fts_query, fl, fts_limit], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?;
+            for item in iter {
+                let (k, n, p, f) = item?;
+                if seen.insert((k.clone(), p.clone())) {
+                    rows.push(FindRow {
+                        kind: k,
+                        name: n,
+                        path: p,
+                        file: f,
+                        line: None,
+                    });
+                }
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT kind, name, path, file FROM symbols_fts
+                 WHERE symbols_fts MATCH ?1
+                 LIMIT ?2",
+            )?;
+            let iter = stmt.query_map(params![fts_query, fts_limit], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?;
+            for item in iter {
+                let (k, n, p, f) = item?;
+                if seen.insert((k.clone(), p.clone())) {
+                    rows.push(FindRow {
+                        kind: k,
+                        name: n,
+                        path: p,
+                        file: f,
+                        line: None,
+                    });
+                }
+            }
+        }
+    }
+
+    // Run escaped LIKE substring recall whenever FTS didn't fill limit or query is a single term
+    // (so underscore-joined suffixes like `acid_act` are never hidden behind FTS5 prefix hits).
+    let run_like = !q_norm.contains(char::is_whitespace) || rows.len() < limit;
+    if run_like {
+        let like_pat = format!("%{}%", escape_like(&q_norm.to_lowercase()));
+        let like_limit = (limit.saturating_mul(4)).max(200) as i64;
+        if kind_str.is_none() || kind_str == Some("type") {
+            let sql = if file_like.is_some() {
+                "SELECT t.path, COALESCE(f.rel_path, ''), t.line
+                 FROM types t LEFT JOIN files f ON t.file_id = f.id
+                 WHERE lower(t.path) LIKE ?1 ESCAPE '\\'
+                   AND COALESCE(f.rel_path, '') LIKE ?2 ESCAPE '\\'
+                 LIMIT ?3"
+            } else {
+                "SELECT t.path, COALESCE(f.rel_path, ''), t.line
+                 FROM types t LEFT JOIN files f ON t.file_id = f.id
+                 WHERE lower(t.path) LIKE ?1 ESCAPE '\\'
+                 LIMIT ?2"
+            };
+            let mut stmt = conn.prepare(sql)?;
+            let mapper = |r: &rusqlite::Row<'_>| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                ))
+            };
+            let items: Vec<_> = if let Some(ref fl) = file_like {
+                stmt.query_map(params![like_pat, fl, like_limit], mapper)?
+                    .collect::<rusqlite::Result<_>>()?
+            } else {
+                stmt.query_map(params![like_pat, like_limit], mapper)?
+                    .collect::<rusqlite::Result<_>>()?
+            };
+            for (p, f, ln) in items {
+                let name = p.rsplit('/').next().unwrap_or(&p).to_owned();
+                if seen.insert(("type".to_owned(), p.clone())) {
+                    rows.push(FindRow {
+                        kind: "type".to_owned(),
+                        name,
+                        path: p,
+                        file: f,
+                        line: ln,
+                    });
+                }
+            }
+        }
+        if kind_str.is_none() || kind_str == Some("proc") {
+            let sql = if file_like.is_some() {
+                "SELECT p.owner_path, p.name, f.rel_path, p.line_start
+                 FROM procs p JOIN files f ON p.file_id = f.id
+                 WHERE (lower(p.name) LIKE ?1 ESCAPE '\\'
+                        OR lower(p.owner_path || '/proc/' || p.name) LIKE ?1 ESCAPE '\\')
+                   AND f.rel_path LIKE ?2 ESCAPE '\\'
+                 ORDER BY p.override_index DESC, p.load_order DESC
+                 LIMIT ?3"
+            } else {
+                "SELECT p.owner_path, p.name, f.rel_path, p.line_start
+                 FROM procs p JOIN files f ON p.file_id = f.id
+                 WHERE lower(p.name) LIKE ?1 ESCAPE '\\'
+                    OR lower(p.owner_path || '/proc/' || p.name) LIKE ?1 ESCAPE '\\'
+                 ORDER BY p.override_index DESC, p.load_order DESC
+                 LIMIT ?2"
+            };
+            let mut stmt = conn.prepare(sql)?;
+            let mapper = |r: &rusqlite::Row<'_>| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            };
+            let items: Vec<_> = if let Some(ref fl) = file_like {
+                stmt.query_map(params![like_pat, fl, like_limit], mapper)?
+                    .collect::<rusqlite::Result<_>>()?
+            } else {
+                stmt.query_map(params![like_pat, like_limit], mapper)?
+                    .collect::<rusqlite::Result<_>>()?
+            };
+            for (owner, name, f, ln) in items {
+                let p = if owner.is_empty() {
+                    format!("/proc/{name}")
+                } else {
+                    format!("{owner}/proc/{name}")
+                };
+                if seen.insert(("proc".to_owned(), p.clone())) {
+                    rows.push(FindRow {
+                        kind: "proc".to_owned(),
+                        name,
+                        path: p,
+                        file: f,
+                        line: Some(ln),
+                    });
+                }
+            }
+        }
+        if kind_str.is_none() || kind_str == Some("macro") {
+            let sql = if file_like.is_some() {
+                "SELECT m.name, COALESCE(f.rel_path, ''), m.line
+                 FROM macros m LEFT JOIN files f ON m.file_id = f.id
+                 WHERE lower(m.name) LIKE ?1 ESCAPE '\\'
+                   AND COALESCE(f.rel_path, '') LIKE ?2 ESCAPE '\\'
+                 ORDER BY m.load_order DESC
+                 LIMIT ?3"
+            } else {
+                "SELECT m.name, COALESCE(f.rel_path, ''), m.line
+                 FROM macros m LEFT JOIN files f ON m.file_id = f.id
+                 WHERE lower(m.name) LIKE ?1 ESCAPE '\\'
+                 ORDER BY m.load_order DESC
+                 LIMIT ?2"
+            };
+            let mut stmt = conn.prepare(sql)?;
+            let mapper = |r: &rusqlite::Row<'_>| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                ))
+            };
+            let items: Vec<_> = if let Some(ref fl) = file_like {
+                stmt.query_map(params![like_pat, fl, like_limit], mapper)?
+                    .collect::<rusqlite::Result<_>>()?
+            } else {
+                stmt.query_map(params![like_pat, like_limit], mapper)?
+                    .collect::<rusqlite::Result<_>>()?
+            };
+            for (name, f, ln) in items {
+                if seen.insert(("macro".to_owned(), name.clone())) {
+                    rows.push(FindRow {
+                        kind: "macro".to_owned(),
+                        name: name.clone(),
+                        path: name,
+                        file: f,
+                        line: ln,
+                    });
+                }
+            }
+        }
+    }
+
+    // Rank: exact path/name > suffix match > prefix match > substring.
+    let q_lower = q_norm.to_lowercase();
+    fn score_row<'a>(r: &'a FindRow, q_lower: &str) -> (u8, usize, &'a str) {
+        let nl = r.name.to_lowercase();
+        let pl = r.path.to_lowercase();
+        let rank = if pl == q_lower || nl == q_lower {
+            0
+        } else if nl.starts_with(q_lower) {
+            1
+        } else if pl.ends_with(q_lower) {
+            2
+        } else if nl.contains(q_lower) {
+            3
+        } else {
+            4
+        };
+        (rank, r.path.len(), r.path.as_str())
+    }
+    rows.sort_by(|a, b| score_row(a, &q_lower).cmp(&score_row(b, &q_lower)));
+    rows.truncate(limit);
+
+    // Enrich missing line numbers AND synchronize file path from the same defining row.
+    for row in &mut rows {
+        if row.line.is_none() {
+            match row.kind.as_str() {
+                "type" => {
+                    if let Some((ln, f)) = conn
+                        .query_row(
+                            "SELECT t.line, COALESCE(f.rel_path, '')
+                             FROM types t LEFT JOIN files f ON t.file_id = f.id
+                             WHERE t.path = ?1",
+                            [&row.path],
+                            |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, String>(1)?)),
+                        )
+                        .optional()?
+                    {
+                        row.line = ln;
+                        row.file = f;
+                    }
+                }
+                "macro" => {
+                    let res = if let Some(ref fl) = file_like {
+                        conn.query_row(
+                            "SELECT m.line, COALESCE(f.rel_path, '')
+                             FROM macros m LEFT JOIN files f ON m.file_id = f.id
+                             WHERE m.name = ?1 AND COALESCE(f.rel_path, '') LIKE ?2 ESCAPE '\\'
+                             ORDER BY m.load_order DESC LIMIT 1",
+                            params![row.name, fl],
+                            |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, String>(1)?)),
+                        )
+                        .optional()?
+                    } else {
+                        conn.query_row(
+                            "SELECT m.line, COALESCE(f.rel_path, '')
+                             FROM macros m LEFT JOIN files f ON m.file_id = f.id
+                             WHERE m.name = ?1
+                             ORDER BY m.load_order DESC LIMIT 1",
+                            [&row.name],
+                            |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, String>(1)?)),
+                        )
+                        .optional()?
+                    };
+                    if let Some((ln, f)) = res {
+                        row.line = ln;
+                        row.file = f;
+                    }
+                }
+                "proc" => {
+                    let owner = row
+                        .path
+                        .strip_suffix(&format!("/proc/{}", row.name))
+                        .unwrap_or("");
+                    let res = if let Some(ref fl) = file_like {
+                        conn.query_row(
+                            "SELECT p.line_start, f.rel_path
+                             FROM procs p JOIN files f ON p.file_id = f.id
+                             WHERE p.owner_path = ?1 AND p.name = ?2 AND f.rel_path LIKE ?3 ESCAPE '\\'
+                             ORDER BY p.override_index DESC, p.load_order DESC LIMIT 1",
+                            params![owner, row.name, fl],
+                            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+                        )
+                        .optional()?
+                    } else {
+                        conn.query_row(
+                            "SELECT p.line_start, f.rel_path
+                             FROM procs p JOIN files f ON p.file_id = f.id
+                             WHERE p.owner_path = ?1 AND p.name = ?2
+                             ORDER BY p.override_index DESC, p.load_order DESC LIMIT 1",
+                            params![owner, row.name],
+                            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+                        )
+                        .optional()?
+                    };
+                    if let Some((ln, f)) = res {
+                        row.line = Some(ln);
+                        row.file = f;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if opts.json {
+        return pack_json_items(rows, opts.max_tokens);
+    }
+    if rows.is_empty() {
+        return Ok(format!("no matches for '{query}'\n"));
+    }
+
+    let total_rows = rows.len();
+    let mut budget = TokenBudget::new(opts.max_tokens);
+    budget.set_total(total_rows);
+    for r in rows {
+        let loc = match (r.file.is_empty(), r.line) {
+            (false, Some(l)) => format!("{}:{}", r.file, l),
+            (false, None) => r.file,
+            _ => "(builtins)".to_owned(),
+        };
+        let line = format!("{:<5} {}  [{}]\n", r.kind, r.path, loc);
+        if !budget.try_push_item(&line) {
+            break;
+        }
+    }
+    Ok(budget.finish("narrow with --kind type|proc|macro or --file <substr>"))
+}
+
+pub fn cmd_file(conn: &Connection, opts: &QueryOpts, raw_path: &str) -> Result<String> {
+    let norm = normalize_rel_path(raw_path);
+    let file_row: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT id, rel_path FROM files WHERE rel_path = ?1",
+            [&norm],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+
+    let (file_id, rel_path) = match file_row {
+        Some(pair) => pair,
+        None => {
+            let pat = format!("%/{}", escape_like(norm.trim_start_matches('/')));
+            let mut stmt = conn.prepare(
+                "SELECT id, rel_path FROM files
+                 WHERE rel_path LIKE ?1 ESCAPE '\\'
+                 ORDER BY length(rel_path), rel_path
+                 LIMIT 10",
+            )?;
+            let matches: Vec<(i64, String)> = stmt
+                .query_map([&pat], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            if matches.len() == 1 {
+                matches.into_iter().next().unwrap()
+            } else if matches.is_empty() {
+                if opts.json {
+                    return pack_json_items_with_meta::<()>(
+                        Vec::new(),
+                        Vec::new(),
+                        vec![norm],
+                        opts.max_tokens,
+                    );
+                }
+                return Ok(format!("file not in index: {norm}\n"));
+            } else {
+                let candidates: Vec<String> = matches.into_iter().map(|(_, p)| p).collect();
+                if opts.json {
+                    return pack_json_items_with_meta::<()>(
+                        Vec::new(),
+                        vec![AmbiguousEntry {
+                            target: norm,
+                            candidates,
+                        }],
+                        Vec::new(),
+                        opts.max_tokens,
+                    );
+                }
+                let list = candidates
+                    .into_iter()
+                    .map(|p| format!("  {p}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                return Ok(format!("ambiguous file '{norm}'; candidates:\n{list}\n"));
+            }
+        }
+    };
+
+    #[derive(Serialize)]
+    struct FileProcItem {
+        owner: String,
+        name: String,
+        is_verb: bool,
+        params: String,
+        line_start: i64,
+        line_end: i64,
+        loc: i64,
+    }
+    #[derive(Serialize)]
+    struct FileMacroItem {
+        name: String,
+        params: Option<String>,
+        body: String,
+        line: Option<i64>,
+    }
+    #[derive(Serialize)]
+    struct FileOutline {
+        file: String,
+        truncated: bool,
+        total: usize,
+        shown: usize,
+        types: Vec<(String, Option<i64>)>,
+        procs: Vec<FileProcItem>,
+        macros: Vec<FileMacroItem>,
+    }
+
+    let mut stmt_types = conn.prepare(
+        "SELECT path, line FROM types WHERE file_id = ?1 ORDER BY line, path",
+    )?;
+    let types: Vec<(String, Option<i64>)> = stmt_types
+        .query_map([file_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+
+    let mut stmt_procs = conn.prepare(
+        "SELECT owner_path, name, is_verb, params, line_start, line_end
+         FROM procs WHERE file_id = ?1 ORDER BY line_start",
+    )?;
+    let procs: Vec<FileProcItem> = stmt_procs
+        .query_map([file_id], |r| {
+            let ls: i64 = r.get(4)?;
+            let le: i64 = r.get(5)?;
+            Ok(FileProcItem {
+                owner: r.get(0)?,
+                name: r.get(1)?,
+                is_verb: r.get::<_, i64>(2)? != 0,
+                params: r.get(3)?,
+                line_start: ls,
+                line_end: le,
+                loc: (le - ls + 1).max(1),
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+
+    let mut stmt_macros = conn.prepare(
+        "SELECT name, params, body, line FROM macros WHERE file_id = ?1 ORDER BY line",
+    )?;
+    let macros: Vec<FileMacroItem> = stmt_macros
+        .query_map([file_id], |r| {
+            Ok(FileMacroItem {
+                name: r.get(0)?,
+                params: r.get(1)?,
+                body: r.get(2)?,
+                line: r.get(3)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+
+    let total_items = macros.len() + types.len() + procs.len();
+
+    if opts.json {
+        if opts.max_tokens == 0 {
+            let mut s = serde_json::to_string(&FileOutline {
+                file: rel_path,
+                truncated: false,
+                total: total_items,
+                shown: total_items,
+                types,
+                procs,
+                macros,
+            })?;
+            s.push('\n');
+            return Ok(s);
+        }
+        let empty = FileOutline {
+            file: rel_path.clone(),
+            truncated: false,
+            total: total_items,
+            shown: total_items,
+            types: Vec::new(),
+            procs: Vec::new(),
+            macros: Vec::new(),
+        };
+        let mut used = estimate_tokens(&serde_json::to_string(&empty)?) + 2;
+        let mut kept_macros = Vec::new();
+        let mut kept_types = Vec::new();
+        let mut kept_procs = Vec::new();
+        let mut shown = 0usize;
+        let mut truncated = false;
+
+        for m in macros {
+            let cost = estimate_tokens(&serde_json::to_string(&m)?) + 1;
+            if shown > 0 && used + cost > opts.max_tokens {
+                truncated = true;
+                break;
+            }
+            used += cost;
+            kept_macros.push(m);
+            shown += 1;
+        }
+        if !truncated {
+            for t in types {
+                let cost = estimate_tokens(&serde_json::to_string(&t)?) + 1;
+                if shown > 0 && used + cost > opts.max_tokens {
+                    truncated = true;
+                    break;
+                }
+                used += cost;
+                kept_types.push(t);
+                shown += 1;
+            }
+        }
+        if !truncated {
+            for p in procs {
+                let cost = estimate_tokens(&serde_json::to_string(&p)?) + 1;
+                if shown > 0 && used + cost > opts.max_tokens {
+                    truncated = true;
+                    break;
+                }
+                used += cost;
+                kept_procs.push(p);
+                shown += 1;
+            }
+        }
+
+        let mut s = serde_json::to_string(&FileOutline {
+            file: rel_path,
+            truncated,
+            total: total_items,
+            shown,
+            types: kept_types,
+            procs: kept_procs,
+            macros: kept_macros,
+        })?;
+        s.push('\n');
+        return Ok(s);
+    }
+
+    let mut budget = TokenBudget::new(opts.max_tokens);
+    budget.set_total(total_items);
+    budget.push_header(&format!(
+        "file: {rel_path} ({} types, {} procs, {} macros)\n",
+        types.len(),
+        procs.len(),
+        macros.len()
+    ));
+    for m in macros {
+        let p = m.params.map(|s| format!("({s})")).unwrap_or_default();
+        let ln = m.line.map(|l| format!(":{l}")).unwrap_or_default();
+        let line = format!("  macro {}{p} = {} [{ln}]\n", m.name, m.body);
+        if !budget.try_push_item(&line) {
+            return Ok(budget.finish("increase --max-tokens to view full file outline"));
+        }
+    }
+    for (tp, ln) in types {
+        let ln_str = ln.map(|l| format!(":{l}")).unwrap_or_default();
+        let line = format!("  type  {tp}{ln_str}\n");
+        if !budget.try_push_item(&line) {
+            return Ok(budget.finish("increase --max-tokens to view full file outline"));
+        }
+    }
+    for pr in procs {
+        let kind = if pr.is_verb { "verb" } else { "proc" };
+        let line = format!(
+            "  {kind}  {}/{kind}/{}({})  {}-{} ({} loc)\n",
+            display_owner(&pr.owner),
+            pr.name,
+            pr.params,
+            pr.line_start,
+            pr.line_end,
+            pr.loc
+        );
+        if !budget.try_push_item(&line) {
+            return Ok(budget.finish("increase --max-tokens to view full file outline"));
+        }
+    }
+    Ok(budget.finish("increase --max-tokens to view full file outline"))
+}
+
+fn resolve_type_paths(conn: &Connection, target: &str) -> Result<Vec<String>> {
+    let trimmed = target.trim();
+    if trimmed.starts_with('/') {
+        let exact: Option<String> = conn
+            .query_row("SELECT path FROM types WHERE path = ?1", [trimmed], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        if let Some(p) = exact {
+            return Ok(vec![p]);
+        }
+    }
+    // Exact basename or path-suffix match (`.../lidocaine`, `.../sub/item`)
+    let mut stmt = conn.prepare(
+        "SELECT path FROM types WHERE path LIKE ?1 ESCAPE '\\' ORDER BY length(path), path",
+    )?;
+    let suffix_pat = format!("%/{}", escape_like(trimmed.trim_start_matches('/')));
+    let matches: Vec<String> = stmt
+        .query_map([&suffix_pat], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    if !matches.is_empty() {
+        return Ok(matches);
+    }
+    // Fallback substring match
+    let sub_pat = format!("%{}%", escape_like(trimmed));
+    let mut stmt2 = conn.prepare(
+        "SELECT path FROM types WHERE lower(path) LIKE lower(?1) ESCAPE '\\' ORDER BY length(path), path LIMIT 20",
+    )?;
+    let sub_matches: Vec<String> = stmt2
+        .query_map([&sub_pat], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(sub_matches)
+}
+
+#[derive(Serialize, Clone)]
+struct VarEntry {
+    name: String,
+    owner: String,
+    var_type: Option<String>,
+    const_value: Option<String>,
+    raw_expr: Option<String>,
+    file: Option<String>,
+    line: Option<i64>,
+    is_decl: bool,
+}
+
+#[derive(Serialize, Clone)]
+struct TypeProcSummary {
+    owner: String,
+    name: String,
+    is_verb: bool,
+    params: String,
+    file: String,
+    line_start: i64,
+    line_end: i64,
+    override_count: usize,
+}
+
+#[derive(Serialize)]
+struct TypeReport {
+    path: String,
+    ancestors: Vec<String>,
+    defined_at: Option<String>,
+    override_files: Vec<String>,
+    vars: Vec<VarEntry>,
+    procs: Vec<TypeProcSummary>,
+}
+
+pub fn cmd_type(
+    conn: &Connection,
+    opts: &QueryOpts,
+    targets: &[String],
+    inherited: bool,
+    no_vars: bool,
+    no_procs: bool,
+) -> Result<String> {
+    let mut reports = Vec::new();
+    let mut disambig: Vec<AmbiguousEntry> = Vec::new();
+    let mut missing: Vec<String> = Vec::new();
+
+    for t in targets {
+        let matches = resolve_type_paths(conn, t)?;
+        if matches.is_empty() {
+            missing.push(t.clone());
+            continue;
+        }
+        if matches.len() > 1 {
+            disambig.push(AmbiguousEntry {
+                target: t.clone(),
+                candidates: matches,
+            });
+            continue;
+        }
+        let path = matches.into_iter().next().unwrap();
+
+        // Collect ancestor chain [root-most ... self].
+        let mut chain = Vec::new();
+        let mut cur: Option<String> = Some(path.clone());
+        while let Some(c) = cur {
+            let parent: Option<String> = conn
+                .query_row("SELECT parent_path FROM types WHERE path = ?1", [&c], |r| {
+                    r.get(0)
+                })
+                .optional()?
+                .flatten();
+            chain.push(c);
+            cur = parent;
+        }
+        chain.reverse();
+
+        let defined_at: Option<String> = conn
+            .query_row(
+                "SELECT f.rel_path || ':' || t.line FROM types t JOIN files f ON t.file_id = f.id WHERE t.path = ?1",
+                [&path],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        // Files touching this type (definition + var declarations/overrides + procs) ordered by load_order.
+        let mut ov_stmt = conn.prepare(
+            "SELECT f.rel_path, MIN(src.lo) as first_lo FROM (
+                SELECT file_id, 0 AS lo FROM types WHERE path = ?1 AND file_id IS NOT NULL
+                UNION ALL
+                SELECT file_id, load_order AS lo FROM type_vars WHERE type_path = ?1 AND file_id IS NOT NULL
+                UNION ALL
+                SELECT decl_file_id AS file_id, 0 AS lo FROM type_vars WHERE type_path = ?1 AND decl_file_id IS NOT NULL
+                UNION ALL
+                SELECT file_id, load_order AS lo FROM procs WHERE owner_path = ?1
+             ) src JOIN files f ON src.file_id = f.id
+             GROUP BY f.rel_path
+             ORDER BY first_lo, f.load_order",
+        )?;
+        let override_files: Vec<String> = ov_stmt
+            .query_map([&path], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+
+        let scope_paths: Vec<String> = if inherited {
+            chain.clone()
+        } else {
+            vec![path.clone()]
+        };
+
+        let mut vars_map: BTreeMap<String, VarEntry> = BTreeMap::new();
+        if !no_vars {
+            let mut stmt_v = conn.prepare(
+                "SELECT v.name, v.var_type, v.const_value, v.raw_expr, f.rel_path, v.line, v.is_decl
+                 FROM type_vars v LEFT JOIN files f ON v.file_id = f.id
+                 WHERE v.type_path = ?1
+                 ORDER BY v.load_order, v.id",
+            )?;
+            for sp in &scope_paths {
+                let iter = stmt_v.query_map([sp], |r| {
+                    Ok(VarEntry {
+                        name: r.get(0)?,
+                        owner: sp.clone(),
+                        var_type: r.get(1)?,
+                        const_value: r.get(2)?,
+                        raw_expr: r.get(3)?,
+                        file: r.get(4)?,
+                        line: r.get(5)?,
+                        is_decl: r.get::<_, i64>(6)? != 0,
+                    })
+                })?;
+                for v in iter {
+                    let entry = v?;
+                    vars_map.insert(entry.name.clone(), entry);
+                }
+            }
+        }
+
+        let mut procs_map: BTreeMap<String, TypeProcSummary> = BTreeMap::new();
+        if !no_procs {
+            let mut stmt_p = conn.prepare(
+                "SELECT p.name, p.is_verb, p.params, f.rel_path, p.line_start, p.line_end
+                 FROM procs p JOIN files f ON p.file_id = f.id
+                 WHERE p.owner_path = ?1
+                 ORDER BY p.load_order, p.override_index",
+            )?;
+            for sp in &scope_paths {
+                let iter = stmt_p.query_map([sp], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)? != 0,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, i64>(5)?,
+                    ))
+                })?;
+                for item in iter {
+                    let (name, is_verb, params_str, file, ls, le) = item?;
+                    let cnt = procs_map
+                        .get(&name)
+                        .map(|prev| prev.override_count + 1)
+                        .unwrap_or(1);
+                    procs_map.insert(
+                        name.clone(),
+                        TypeProcSummary {
+                            owner: sp.clone(),
+                            name,
+                            is_verb,
+                            params: params_str,
+                            file,
+                            line_start: ls,
+                            line_end: le,
+                            override_count: cnt,
+                        },
+                    );
+                }
+            }
+        }
+
+        reports.push(TypeReport {
+            path,
+            ancestors: chain,
+            defined_at,
+            override_files,
+            vars: vars_map.into_values().collect(),
+            procs: procs_map.into_values().collect(),
+        });
+    }
+
+    if opts.json {
+        return pack_json_items_with_meta(reports, disambig, missing, opts.max_tokens);
+    }
+
+    let total_items: usize = reports.iter().map(|r| 1 + r.vars.len() + r.procs.len()).sum();
+    let mut budget = TokenBudget::new(opts.max_tokens);
+    budget.set_total(total_items);
+    for entry in &disambig {
+        let mut msg = format!("multiple types match '{}':\n", entry.target);
+        for m in entry.candidates.iter().take(20) {
+            msg.push_str(&format!("  {m}\n"));
+        }
+        budget.push_header(&msg);
+    }
+    if !missing.is_empty() {
+        budget.push_header(&format!("type not found: {}\n", missing.join(", ")));
+    }
+    for rep in reports {
+        let mut block = String::new();
+        block.push_str(&format!("type {}\n", rep.path));
+        if rep.ancestors.len() > 1 {
+            block.push_str(&format!("  chain: {}\n", rep.ancestors.join(" -> ")));
+        }
+        if let Some(def) = &rep.defined_at {
+            block.push_str(&format!("  def:   {def}\n"));
+        }
+        if !rep.override_files.is_empty() {
+            block.push_str(&format!("  files: {}\n", rep.override_files.join(" -> ")));
+        }
+        if !budget.try_push_item(&block) {
+            break;
+        }
+        for v in rep.vars {
+            let val_str = match (&v.const_value, &v.raw_expr) {
+                (Some(c), Some(raw)) if c != raw => format!("{c}  (expr: {raw})"),
+                (Some(c), _) => c.clone(),
+                (None, Some(raw)) => raw.clone(),
+                (None, None) => "null".to_owned(),
+            };
+            let loc = match (&v.file, v.line) {
+                (Some(f), Some(l)) => format!("{f}:{l}"),
+                _ => String::new(),
+            };
+            let owner_note = if inherited && v.owner != rep.path {
+                format!(" via {}", v.owner)
+            } else {
+                String::new()
+            };
+            let line = format!("  var {} = {}  [{}{}]\n", v.name, val_str, loc, owner_note);
+            if !budget.try_push_item(&line) {
+                return Ok(budget.finish("use --no-vars or --no-procs or increase --max-tokens"));
+            }
+        }
+        for p in rep.procs {
+            let kind = if p.is_verb { "verb" } else { "proc" };
+            let ov = if p.override_count > 1 {
+                format!(", {} defs", p.override_count)
+            } else {
+                String::new()
+            };
+            let owner_note = if inherited && p.owner != rep.path {
+                format!(" via {}", p.owner)
+            } else {
+                String::new()
+            };
+            let line = format!(
+                "  {kind} {}({})  [{}:{}-{}{}{}]\n",
+                p.name, p.params, p.file, p.line_start, p.line_end, ov, owner_note
+            );
+            if !budget.try_push_item(&line) {
+                return Ok(budget.finish("use --no-vars or --no-procs or increase --max-tokens"));
+            }
+        }
+    }
+
+    Ok(budget.finish("use --no-vars / --no-procs or increase --max-tokens"))
+}
+
+#[derive(Serialize)]
+struct ProcOutputItem {
+    owner: String,
+    name: String,
+    is_verb: bool,
+    params: String,
+    file: String,
+    line_start: i64,
+    line_end: i64,
+    override_index: i64,
+    has_parent_call: bool,
+    parent_def: Option<String>,
+    code: Option<String>,
+    macros: Vec<MacroSummary>,
+}
+
+#[derive(Serialize, Clone)]
+struct MacroSummary {
+    name: String,
+    params: Option<String>,
+    body: String,
+    file: Option<String>,
+    line: Option<i64>,
+}
+
+#[derive(Clone)]
+struct ProcRow {
+    owner: String,
+    name: String,
+    is_verb: bool,
+    params: String,
+    file: String,
+    line_start: i64,
+    line_end: i64,
+    override_index: i64,
+    has_parent_call: bool,
+}
+
+fn find_immediate_parent_proc(conn: &Connection, pr: &ProcRow) -> Result<Option<ProcRow>> {
+    // 1. Same owner earlier override (lower override_index).
+    let same_owner: Option<ProcRow> = conn
+        .query_row(
+            "SELECT p.owner_path, p.name, p.is_verb, p.params, f.rel_path, p.line_start, p.line_end, p.override_index, p.has_parent_call
+             FROM procs p JOIN files f ON p.file_id = f.id
+             WHERE p.owner_path = ?1 AND p.name = ?2 AND p.override_index < ?3
+             ORDER BY p.override_index DESC LIMIT 1",
+            params![pr.owner, pr.name, pr.override_index],
+            |r| {
+                Ok(ProcRow {
+                    owner: r.get(0)?,
+                    name: r.get(1)?,
+                    is_verb: r.get::<_, i64>(2)? != 0,
+                    params: r.get(3)?,
+                    file: r.get(4)?,
+                    line_start: r.get(5)?,
+                    line_end: r.get(6)?,
+                    override_index: r.get(7)?,
+                    has_parent_call: r.get::<_, i64>(8)? != 0,
+                })
+            },
+        )
+        .optional()?;
+    if same_owner.is_some() {
+        return Ok(same_owner);
+    }
+
+    // 2. Walk ancestor types.
+    let mut cur: Option<String> = conn
+        .query_row(
+            "SELECT parent_path FROM types WHERE path = ?1",
+            [&pr.owner],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    while let Some(anc) = cur {
+        let found: Option<ProcRow> = conn
+            .query_row(
+                "SELECT p.owner_path, p.name, p.is_verb, p.params, f.rel_path, p.line_start, p.line_end, p.override_index, p.has_parent_call
+                 FROM procs p JOIN files f ON p.file_id = f.id
+                 WHERE p.owner_path = ?1 AND p.name = ?2
+                 ORDER BY p.override_index DESC LIMIT 1",
+                params![anc, pr.name],
+                |r| {
+                    Ok(ProcRow {
+                        owner: r.get(0)?,
+                        name: r.get(1)?,
+                        is_verb: r.get::<_, i64>(2)? != 0,
+                        params: r.get(3)?,
+                        file: r.get(4)?,
+                        line_start: r.get(5)?,
+                        line_end: r.get(6)?,
+                        override_index: r.get(7)?,
+                        has_parent_call: r.get::<_, i64>(8)? != 0,
+                    })
+                },
+            )
+            .optional()?;
+        if found.is_some() {
+            return Ok(found);
+        }
+        cur = conn
+            .query_row("SELECT parent_path FROM types WHERE path = ?1", [&anc], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .flatten();
+    }
+    Ok(None)
+}
+
+fn fetch_macros_on_demand(
+    conn: &Connection,
+    candidates: &[(String, bool)],
+    cache: &mut HashMap<String, Option<MacroSummary>>,
+) -> Result<(Vec<MacroSummary>, usize)> {
+    let mut missing: Vec<String> = Vec::new();
+    let mut seen_missing: HashSet<String> = HashSet::new();
+    for (name, _) in candidates {
+        if !cache.contains_key(name) && seen_missing.insert(name.clone()) {
+            missing.push(name.clone());
+        }
+    }
+
+    let mut loaded = 0usize;
+    if !missing.is_empty() {
+        for chunk in missing.chunks(200) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT m.name, m.params, m.body, f.rel_path, m.line
+                 FROM macros m LEFT JOIN files f ON m.file_id = f.id
+                 WHERE m.name IN ({placeholders})
+                 ORDER BY m.load_order"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let bind_vals: Vec<Value> = chunk.iter().cloned().map(Value::from).collect();
+            let iter = stmt.query_map(rusqlite::params_from_iter(bind_vals), |r| {
+                Ok(MacroSummary {
+                    name: r.get(0)?,
+                    params: r.get(1)?,
+                    body: r.get(2)?,
+                    file: r.get(3)?,
+                    line: r.get(4)?,
+                })
+            })?;
+            for item in iter {
+                let ms = item?;
+                loaded += 1;
+                cache.insert(ms.name.clone(), Some(ms));
+            }
+            for name in chunk {
+                cache.entry(name.clone()).or_insert(None);
+            }
+        }
+    }
+
+    let mut used = Vec::new();
+    let mut seen_used = HashSet::new();
+    for (name, followed_by_paren) in candidates {
+        if let Some(Some(ms)) = cache.get(name) {
+            let is_fn = ms.params.is_some();
+            if is_fn == *followed_by_paren && seen_used.insert(name.clone()) {
+                used.push(ms.clone());
+            }
+        }
+    }
+    Ok((used, loaded))
+}
+
+#[derive(Debug, Default)]
+#[allow(dead_code)]
+struct ProcExecStats {
+    macros_loaded: usize,
+    procs_sliced: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_proc(
+    conn: &Connection,
+    opts: &QueryOpts,
+    targets: &[String],
+    owner_filter: Option<&str>,
+    file_filter: Option<&str>,
+    code: bool,
+    with_parents: bool,
+    no_macros: bool,
+    raw: bool,
+) -> Result<String> {
+    let (out, _stats) = cmd_proc_inner(
+        conn,
+        opts,
+        targets,
+        owner_filter,
+        file_filter,
+        code,
+        with_parents,
+        no_macros,
+        raw,
+    )?;
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_proc_inner(
+    conn: &Connection,
+    opts: &QueryOpts,
+    targets: &[String],
+    owner_filter: Option<&str>,
+    file_filter: Option<&str>,
+    code: bool,
+    with_parents: bool,
+    no_macros: bool,
+    raw: bool,
+) -> Result<(String, ProcExecStats)> {
+    let mut stats = ProcExecStats::default();
+    let owner_sub = owner_filter.map(|s| s.to_lowercase());
+    let file_sub = file_filter.map(normalize_rel_path);
+
+    let mut rows: Vec<ProcRow> = Vec::new();
+    let mut seen: HashSet<(String, String, String, i64)> = HashSet::new();
+
+    for target in targets {
+        let trimmed = target.trim();
+        let (explicit_owner, proc_name) = if let Some((o, n)) = trimmed.rsplit_once("/proc/") {
+            (Some(o.to_owned()), n.to_owned())
+        } else if let Some((o, n)) = trimmed.rsplit_once("/verb/") {
+            (Some(o.to_owned()), n.to_owned())
+        } else {
+            (None, trimmed.to_owned())
+        };
+
+        let mut stmt = conn.prepare(
+            "SELECT p.owner_path, p.name, p.is_verb, p.params, f.rel_path, p.line_start, p.line_end, p.override_index, p.has_parent_call
+             FROM procs p JOIN files f ON p.file_id = f.id
+             WHERE p.name = ?1
+             ORDER BY p.owner_path, p.override_index DESC, p.load_order DESC",
+        )?;
+        let iter = stmt.query_map([&proc_name], |r| {
+            Ok(ProcRow {
+                owner: r.get(0)?,
+                name: r.get(1)?,
+                is_verb: r.get::<_, i64>(2)? != 0,
+                params: r.get(3)?,
+                file: r.get(4)?,
+                line_start: r.get(5)?,
+                line_end: r.get(6)?,
+                override_index: r.get(7)?,
+                has_parent_call: r.get::<_, i64>(8)? != 0,
+            })
+        })?;
+        for item in iter {
+            let pr = item?;
+            if let Some(ref eo) = explicit_owner
+                && pr.owner != *eo
+            {
+                continue;
+            }
+            if let Some(ref os) = owner_sub
+                && !pr.owner.to_lowercase().contains(os)
+            {
+                continue;
+            }
+            if let Some(ref fs) = file_sub
+                && !pr.file.contains(fs)
+            {
+                continue;
+            }
+            if seen.insert((
+                pr.owner.clone(),
+                pr.name.clone(),
+                pr.file.clone(),
+                pr.line_start,
+            )) {
+                rows.push(pr);
+            }
+        }
+    }
+
+    if rows.is_empty() {
+        if opts.json {
+            let out = pack_json_items_with_meta::<ProcOutputItem>(
+                Vec::new(),
+                Vec::new(),
+                targets.to_vec(),
+                opts.max_tokens,
+            )?;
+            return Ok((out, stats));
+        }
+        return Ok((
+            format!("no procs found for {}\n", targets.join(", ")),
+            stats,
+        ));
+    }
+
+    // If --with-parents, walk parent chain for each matched proc (latest override first).
+    if with_parents {
+        let mut expanded = Vec::new();
+        let mut exp_seen = HashSet::new();
+        for pr in rows {
+            let mut chain = Vec::new();
+            let mut cur = Some(pr);
+            let mut guard = 0usize;
+            while let Some(node) = cur {
+                let next = if node.has_parent_call && guard < 16 {
+                    guard += 1;
+                    find_immediate_parent_proc(conn, &node)?
+                } else {
+                    None
+                };
+                chain.push(node);
+                cur = next;
+            }
+            for item in chain {
+                let k = (
+                    item.owner.clone(),
+                    item.name.clone(),
+                    item.file.clone(),
+                    item.line_start,
+                );
+                if exp_seen.insert(k) {
+                    expanded.push(item);
+                }
+            }
+        }
+        rows = expanded;
+    }
+
+    let want_code = code || with_parents;
+    let total_rows = rows.len();
+    let mut macro_cache: HashMap<String, Option<MacroSummary>> = HashMap::new();
+    let mut file_cache: HashMap<String, Vec<String>> = HashMap::new();
+
+    if opts.json {
+        let mut outputs = Vec::new();
+        let mut used = 40usize;
+        let mut truncated = false;
+        for pr in rows {
+            let item = build_proc_output_item(
+                conn,
+                opts,
+                pr,
+                want_code,
+                no_macros,
+                raw,
+                &mut macro_cache,
+                &mut file_cache,
+                &mut stats,
+            )?;
+            if opts.max_tokens > 0 {
+                let cost = estimate_tokens(&serde_json::to_string(&item)?) + 1;
+                if !outputs.is_empty() && used + cost > opts.max_tokens {
+                    truncated = true;
+                    break;
+                }
+                used += cost;
+            }
+            outputs.push(item);
+        }
+        let env = JsonEnvelope {
+            truncated,
+            total: total_rows,
+            shown: outputs.len(),
+            items: outputs,
+            ambiguous: Vec::new(),
+            missing: Vec::new(),
+        };
+        let mut s = serde_json::to_string(&env)?;
+        s.push('\n');
+        return Ok((s, stats));
+    }
+
+    let mut budget = TokenBudget::new(opts.max_tokens);
+    budget.set_total(total_rows);
+    for pr in rows {
+        let item = build_proc_output_item(
+            conn,
+            opts,
+            pr,
+            want_code,
+            no_macros,
+            raw,
+            &mut macro_cache,
+            &mut file_cache,
+            &mut stats,
+        )?;
+        let kind = if item.is_verb { "verb" } else { "proc" };
+        let ov_tag = if item.override_index > 0 {
+            format!(" [override #{}]", item.override_index)
+        } else {
+            String::new()
+        };
+        let mut block = format!(
+            "{}/{kind}/{}({})  [{}:{}-{}]{}\n",
+            display_owner(&item.owner),
+            item.name,
+            item.params,
+            item.file,
+            item.line_start,
+            item.line_end,
+            ov_tag
+        );
+        if let Some(pdef) = &item.parent_def {
+            block.push_str(&format!("  ..() -> {pdef}\n"));
+        }
+        if let Some(code_str) = &item.code {
+            block.push_str(code_str);
+            if !code_str.ends_with('\n') {
+                block.push('\n');
+            }
+            if !item.macros.is_empty() {
+                block.push_str("  [macros]\n");
+                for m in &item.macros {
+                    let p = m
+                        .params
+                        .as_deref()
+                        .map(|s| format!("({s})"))
+                        .unwrap_or_default();
+                    let loc = match (&m.file, m.line) {
+                        (Some(f), Some(l)) => format!("  [{f}:{l}]"),
+                        _ => String::new(),
+                    };
+                    block.push_str(&format!("    {}{p} = {}{loc}\n", m.name, m.body));
+                }
+            }
+            block.push('\n');
+        }
+        if !budget.try_push_item(&block) {
+            break;
+        }
+    }
+
+    Ok((
+        budget.finish("narrow with --owner <path> or --file <substr>, or omit --code"),
+        stats,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_proc_output_item(
+    conn: &Connection,
+    opts: &QueryOpts,
+    pr: ProcRow,
+    want_code: bool,
+    no_macros: bool,
+    raw: bool,
+    macro_cache: &mut HashMap<String, Option<MacroSummary>>,
+    file_cache: &mut HashMap<String, Vec<String>>,
+    stats: &mut ProcExecStats,
+) -> Result<ProcOutputItem> {
+    let parent_def = if pr.has_parent_call {
+        find_immediate_parent_proc(conn, &pr)?.map(|p| {
+            format!(
+                "{}/proc/{} [{}:{}-{}]",
+                display_owner(&p.owner),
+                p.name,
+                p.file,
+                p.line_start,
+                p.line_end
+            )
+        })
+    } else {
+        None
+    };
+
+    let (sliced, macros_used) = if want_code {
+        if !file_cache.contains_key(&pr.file)
+            && let Ok(lines) = read_source_lines(opts.root, &pr.file)
+        {
+            file_cache.insert(pr.file.clone(), lines);
+        }
+        if let Some(lines) = file_cache.get(&pr.file) {
+            stats.procs_sliced += 1;
+            let code_str = slice_proc_code(
+                lines,
+                pr.line_start as usize,
+                pr.line_end as usize,
+                raw,
+                opts.fold_macros,
+            );
+            let used = if !no_macros {
+                let candidates = extract_candidate_macro_idents(&code_str);
+                let (u, loaded) = fetch_macros_on_demand(conn, &candidates, macro_cache)?;
+                stats.macros_loaded += loaded;
+                u
+            } else {
+                Vec::new()
+            };
+            (Some(code_str), used)
+        } else {
+            (None, Vec::new())
+        }
+    } else {
+        (None, Vec::new())
+    };
+
+    Ok(ProcOutputItem {
+        owner: pr.owner,
+        name: pr.name,
+        is_verb: pr.is_verb,
+        params: pr.params,
+        file: pr.file,
+        line_start: pr.line_start,
+        line_end: pr.line_end,
+        override_index: pr.override_index,
+        has_parent_call: pr.has_parent_call,
+        parent_def,
+        code: sliced,
+        macros: macros_used,
+    })
+}
+
+pub fn cmd_macro(conn: &Connection, opts: &QueryOpts, names: &[String]) -> Result<String> {
+    #[derive(Serialize)]
+    struct MacroOut {
+        name: String,
+        params: Option<String>,
+        body: String,
+        file: Option<String>,
+        line: Option<i64>,
+    }
+
+    let mut out = Vec::new();
+    let mut missing = Vec::new();
+    let mut stmt = conn.prepare(
+        "SELECT m.name, m.params, m.body, f.rel_path, m.line
+         FROM macros m LEFT JOIN files f ON m.file_id = f.id
+         WHERE m.name = ?1
+         ORDER BY m.load_order",
+    )?;
+    for n in names {
+        let rows: Vec<MacroOut> = stmt
+            .query_map([n.trim()], |r| {
+                Ok(MacroOut {
+                    name: r.get(0)?,
+                    params: r.get(1)?,
+                    body: r.get(2)?,
+                    file: r.get(3)?,
+                    line: r.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        if rows.is_empty() {
+            missing.push(n.clone());
+        } else {
+            out.extend(rows);
+        }
+    }
+
+    if opts.json {
+        return pack_json_items_with_meta(out, Vec::new(), missing, opts.max_tokens);
+    }
+
+    let total_out = out.len();
+    let mut budget = TokenBudget::new(opts.max_tokens);
+    budget.set_total(total_out);
+    for m in out {
+        let p = m.params.map(|s| format!("({s})")).unwrap_or_default();
+        let loc = match (m.file, m.line) {
+            (Some(f), Some(l)) => format!("{f}:{l}"),
+            _ => "(unknown)".to_owned(),
+        };
+        let line = format!("{}{p} = {}  [{loc}]\n", m.name, m.body);
+        if !budget.try_push_item(&line) {
+            break;
+        }
+    }
+    if !missing.is_empty() {
+        budget.push_raw(&format!("not found: {}\n", missing.join(", ")));
+    }
+    Ok(budget.finish("increase --max-tokens or query fewer macros"))
+}
+
+pub fn cmd_refs(
+    conn: &Connection,
+    opts: &QueryOpts,
+    symbol: &str,
+    kind: Option<SymbolKind>,
+    file_filter: Option<&str>,
+) -> Result<String> {
+    let sym = symbol.trim();
+    let kind_str = kind.map(SymbolKind::as_str);
+    let file_like = file_filter.map(|f| format!("%{}%", escape_like(&normalize_rel_path(f))));
+
+    #[derive(Serialize)]
+    struct RefOut {
+        symbol: String,
+        kind: String,
+        file: String,
+        line: i64,
+        from_owner: Option<String>,
+        from_proc: Option<String>,
+    }
+
+    let mut sql = String::from(
+        "SELECT r.symbol, r.kind, f.rel_path, r.line, r.from_owner, r.from_proc
+         FROM refs r JOIN files f ON r.file_id = f.id
+         WHERE r.symbol = ?",
+    );
+    let mut bind_vals: Vec<Value> = vec![Value::from(sym.to_owned())];
+    if let Some(ks) = kind_str {
+        sql.push_str(" AND r.kind = ?");
+        bind_vals.push(Value::from(ks.to_owned()));
+    }
+    if let Some(fl) = file_like {
+        sql.push_str(" AND f.rel_path LIKE ? ESCAPE '\\'");
+        bind_vals.push(Value::from(fl));
+    }
+    sql.push_str(" ORDER BY f.rel_path, r.line");
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows: Vec<RefOut> = stmt
+        .query_map(rusqlite::params_from_iter(bind_vals), |r| {
+            Ok(RefOut {
+                symbol: r.get(0)?,
+                kind: r.get(1)?,
+                file: r.get(2)?,
+                line: r.get(3)?,
+                from_owner: r.get(4)?,
+                from_proc: r.get(5)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+
+    if opts.json {
+        return pack_json_items(rows, opts.max_tokens);
+    }
+    if rows.is_empty() {
+        return Ok(format!("no refs found for '{sym}'\n"));
+    }
+
+    // Group compactly by file.
+    let mut by_file: BTreeMap<String, Vec<RefOut>> = BTreeMap::new();
+    for r in rows {
+        by_file.entry(r.file.clone()).or_default().push(r);
+    }
+
+    let total_files = by_file.len();
+    let mut budget = TokenBudget::new(opts.max_tokens);
+    budget.set_total(total_files);
+    for (file, entries) in by_file {
+        let details = entries
+            .iter()
+            .map(|e| match (&e.from_owner, &e.from_proc) {
+                (Some(o), Some(p)) if !o.is_empty() => format!("{}:{o}/{p}", e.line),
+                (_, Some(p)) => format!("{}:{p}", e.line),
+                _ => e.line.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let block = format!("{file} ({}) -> {details}\n", entries.len());
+        if !budget.try_push_item(&block) {
+            break;
+        }
+    }
+    Ok(budget.finish("narrow with --kind type|proc|macro or --file <substr>"))
+}
+
+pub fn cmd_children(
+    conn: &Connection,
+    opts: &QueryOpts,
+    type_path: &str,
+    max_depth: Option<usize>,
+) -> Result<String> {
+    let resolved = resolve_type_paths(conn, type_path)?;
+    if resolved.is_empty() {
+        if opts.json {
+            return pack_json_items_with_meta::<()>(
+                Vec::new(),
+                Vec::new(),
+                vec![type_path.to_owned()],
+                opts.max_tokens,
+            );
+        }
+        return Ok(format!("type not found: {type_path}\n"));
+    }
+    if resolved.len() > 1 {
+        if opts.json {
+            return pack_json_items_with_meta::<()>(
+                Vec::new(),
+                vec![AmbiguousEntry {
+                    target: type_path.to_owned(),
+                    candidates: resolved,
+                }],
+                Vec::new(),
+                opts.max_tokens,
+            );
+        }
+        return Ok(format!(
+            "ambiguous type '{type_path}'; specify full path:\n  {}\n",
+            resolved.join("\n  ")
+        ));
+    }
+    let root_path = resolved.into_iter().next().unwrap();
+
+    #[derive(Serialize)]
+    struct ChildOut {
+        path: String,
+        depth: usize,
+        file: Option<String>,
+        line: Option<i64>,
+    }
+
+    let mut stmt = conn.prepare(
+        "SELECT t.path, f.rel_path, t.line
+         FROM types t LEFT JOIN files f ON t.file_id = f.id
+         WHERE t.parent_path = ?1
+         ORDER BY t.path",
+    )?;
+
+    let mut out = Vec::new();
+    let mut stack: Vec<(String, usize, Option<String>, Option<i64>)> =
+        vec![(root_path.clone(), 0, None, None)];
+    let mut visited: HashSet<String> = HashSet::new();
+    visited.insert(root_path.clone());
+
+    // Strict preorder DFS preserving alphabetical sibling order.
+    while let Some((cur, depth, cf, cl)) = stack.pop() {
+        if depth > 0 {
+            out.push(ChildOut {
+                path: cur.clone(),
+                depth,
+                file: cf,
+                line: cl,
+            });
+        }
+        if let Some(md) = max_depth
+            && depth >= md
+        {
+            continue;
+        }
+        let children: Vec<(String, Option<String>, Option<i64>)> = stmt
+            .query_map([&cur], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (cp, ch_f, ch_l) in children.into_iter().rev() {
+            if visited.insert(cp.clone()) {
+                stack.push((cp, depth + 1, ch_f, ch_l));
+            }
+        }
+    }
+
+    if opts.json {
+        return pack_json_items(out, opts.max_tokens);
+    }
+
+    let mut budget = TokenBudget::new(opts.max_tokens);
+    budget.set_total(out.len());
+    budget.push_header(&format!("children of {root_path} ({} subtypes)\n", out.len()));
+    for c in out {
+        let indent = "  ".repeat(c.depth);
+        let loc = match (c.file, c.line) {
+            (Some(f), Some(l)) => format!("  [{f}:{l}]"),
+            _ => String::new(),
+        };
+        let line = format!("{indent}{}{loc}\n", c.path);
+        if !budget.try_push_item(&line) {
+            break;
+        }
+    }
+    Ok(budget.finish("narrow with --depth <N> or increase --max-tokens"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::open_readonly;
+    use crate::indexer::build_index;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn end_to_end_mini_dm_fixture() {
+        let dir = TempDir::new("e2e");
+        let root = &dir.0;
+        fs::create_dir_all(root.join("code")).unwrap();
+        fs::create_dir_all(root.join("modular")).unwrap();
+
+        fs::write(
+            root.join("test.dme"),
+            "#include \"code\\base.dm\"\n#include \"modular\\override.dm\"\n",
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("code/base.dm"),
+            concat!(
+                "#define REM 2.5\n",
+                "#define LANG(key, txt) txt\n",
+                "/datum/reagent\n",
+                "\tvar/metabolization_rate = 0.2 * REM\n",
+                "\tvar/overdose_threshold = 0\n",
+                "\tvar/datum/helper/helper_ref = /datum/helper/sub\n",
+                "/datum/reagent/proc/on_mob_life(mob/M)\n",
+                "\t// base comment\n",
+                "\treturn 1\n",
+                "/datum/reagent/medicine\n",
+                "\toverdose_threshold = 30\n",
+                "/datum/reagent/medicine/heal\n",
+                "\tmetabolization_rate = 0.5 * REM\n",
+                "/datum/reagent/medicine/heal/on_mob_life(mob/M)\n",
+                "\t. = ..()\n",
+                "\tto_chat(M, LANG(\"datum.1234\", \"Healing\"))\n",
+                "\treturn REM\n",
+                "/datum/helper/sub\n",
+            ),
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("modular/override.dm"),
+            concat!(
+                "/datum/reagent/medicine/heal\n",
+                "\toverdose_threshold = 45\n",
+                "/datum/reagent/medicine/heal/on_mob_life(mob/M)\n",
+                "\t. = ..()\n",
+                "\treturn 2\n",
+            ),
+        )
+        .unwrap();
+
+        let db_path = root.join(".dm-index.sqlite");
+        let stats = build_index(root, None, &db_path).expect("build_index succeeds");
+        assert_eq!(stats.proc_count, 3);
+        assert_eq!(stats.macro_count, 2);
+
+        let conn = open_readonly(&db_path).unwrap();
+        let indexed_files: Vec<String> = conn
+            .prepare("SELECT rel_path FROM files")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        for expected in ["test.dme", "code/base.dm", "modular/override.dm"] {
+            assert!(
+                indexed_files.iter().any(|f| f == expected),
+                "missing file {expected} in {indexed_files:?}"
+            );
+        }
+        let fold = vec!["LANG".to_owned()];
+        let opts = QueryOpts {
+            root,
+            json: false,
+            max_tokens: 2000,
+            fold_macros: &fold,
+        };
+
+        // 1. find
+        let found = cmd_find(&conn, &opts, "heal", None, None, 20).unwrap();
+        assert!(found.contains("/datum/reagent/medicine/heal"));
+
+        // 2. file
+        let file_out = cmd_file(&conn, &opts, "code/base.dm").unwrap();
+        assert!(file_out.contains("macro REM = 2.5"));
+        assert!(file_out.contains("/datum/reagent/medicine/heal/proc/on_mob_life"));
+
+        // 3. type (merged override + constant eval)
+        let type_out = cmd_type(&conn, &opts, &["heal".to_owned()], true, false, false).unwrap();
+        assert!(type_out.contains("modular/override.dm"));
+        assert!(type_out.contains("overdose_threshold = 45"));
+        assert!(type_out.contains("metabolization_rate = 1.25"));
+
+        // 4. proc --code --with-parents (strips comments, folds LANG, includes REM macro & parent chain)
+        let proc_out = cmd_proc(
+            &conn,
+            &opts,
+            &["on_mob_life".to_owned()],
+            Some("heal"),
+            None,
+            true,
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(proc_out.contains("override #1"));
+        assert!(proc_out.contains("LANG(\"Healing\")"));
+        assert!(!proc_out.contains("datum.1234"));
+        assert!(!proc_out.contains("base comment"));
+        assert!(proc_out.contains("REM = 2.5"));
+        assert!(proc_out.contains("/datum/reagent/proc/on_mob_life"));
+
+        // 5. macro
+        let macro_out = cmd_macro(&conn, &opts, &["REM".to_owned()]).unwrap();
+        assert!(macro_out.contains("REM = 2.5"));
+
+        // 6. refs
+        let refs_out = cmd_refs(&conn, &opts, "REM", Some(SymbolKind::Macro), None).unwrap();
+        assert!(refs_out.contains("code/base.dm"));
+        let type_refs_out = cmd_refs(&conn, &opts, "/datum/helper/sub", Some(SymbolKind::Type), None).unwrap();
+        assert!(type_refs_out.contains("code/base.dm"));
+
+        // 7. children
+        let children_out = cmd_children(&conn, &opts, "/datum/reagent", None).unwrap();
+        assert!(children_out.contains("/datum/reagent/medicine/heal"));
+
+        // 8. --max-tokens truncation
+        let tight_opts = QueryOpts {
+            root,
+            json: false,
+            max_tokens: 15,
+            fold_macros: &fold,
+        };
+        let trunc_out = cmd_find(&conn, &tight_opts, "reagent", None, None, 20).unwrap();
+        assert!(trunc_out.contains("[truncated:"));
+
+        // 9. --json validity
+        let json_opts = QueryOpts {
+            root,
+            json: true,
+            max_tokens: 2000,
+            fold_macros: &fold,
+        };
+        let json_out = cmd_type(&conn, &json_opts, &["/datum/reagent/medicine/heal".to_owned()], false, false, false).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json_out).expect("valid JSON");
+        assert_eq!(parsed["items"][0]["path"], "/datum/reagent/medicine/heal");
+    }
+
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("dm_index_qtest_{name}_{nanos}_{seq}"));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn build_fixture(name: &str, files: &[(&str, &str)]) -> (TempDir, std::path::PathBuf, Connection) {
+        let dir = TempDir::new(name);
+        let mut dme = String::new();
+        for (rel, content) in files {
+            let p = dir.0.join(rel);
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(p, content).unwrap();
+            dme.push_str(&format!("#include \"{}\"\n", rel.replace('/', "\\")));
+        }
+        fs::write(dir.0.join("test.dme"), dme).unwrap();
+        let db_path = dir.0.join(".dm-index.sqlite");
+        build_index(&dir.0, None, &db_path).expect("build_index succeeds");
+        let conn = open_readonly(&db_path).unwrap();
+        (dir, db_path, conn)
+    }
+
+    #[test]
+    fn bug_m1_children_dfs_order() {
+        let (dir, _db, conn) = build_fixture(
+            "m1_children",
+            &[(
+                "code/tree.dm",
+                "/datum/a\n/datum/a/b\n/datum/a/b/d\n/datum/a/c\n",
+            )],
+        );
+        let json_opts = QueryOpts {
+            root: &dir.0,
+            json: true,
+            max_tokens: 2000,
+            fold_macros: &[],
+        };
+        let jout = cmd_children(&conn, &json_opts, "/datum/a", None).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&jout).expect("valid JSON");
+        let paths: Vec<&str> = parsed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(paths, vec!["/datum/a/b", "/datum/a/b/d", "/datum/a/c"]);
+
+        let txt_opts = QueryOpts {
+            root: &dir.0,
+            json: false,
+            max_tokens: 2000,
+            fold_macros: &[],
+        };
+        let tout = cmd_children(&conn, &txt_opts, "/datum/a", None).unwrap();
+        let ib = tout.find("/datum/a/b\n").unwrap_or_else(|| tout.find("/datum/a/b ").unwrap());
+        let id = tout.find("/datum/a/b/d").unwrap();
+        let ic = tout.find("/datum/a/c").unwrap();
+        assert!(ib < id && id < ic, "bad DFS text order:\n{tout}");
+    }
+
+    #[test]
+    fn bug_m2_like_escapes_underscore_and_file_path_boundary() {
+        let (dir, _db, conn) = build_fixture(
+            "m2_like",
+            &[
+                (
+                    "code/test.dm",
+                    "/datum/a_b\n/datum/axb\n/datum/a/b\n",
+                ),
+                ("code/my_test.dm", "/datum/other\n"),
+            ],
+        );
+        let opts = QueryOpts {
+            root: &dir.0,
+            json: true,
+            max_tokens: 2000,
+            fold_macros: &[],
+        };
+
+        let ty = cmd_type(&conn, &opts, &["a_b".to_owned()], false, true, true).unwrap();
+        let ty_json: serde_json::Value = serde_json::from_str(&ty).unwrap();
+        let ty_paths: Vec<&str> = ty_json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(ty_paths, vec!["/datum/a_b"]);
+
+        let found = cmd_find(&conn, &opts, "a_b", None, None, 20).unwrap();
+        let found_json: serde_json::Value = serde_json::from_str(&found).unwrap();
+        let found_paths: Vec<&str> = found_json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["path"].as_str().unwrap())
+            .collect();
+        assert!(found_paths.contains(&"/datum/a_b"), "expected /datum/a_b: {found_paths:?}");
+        assert!(!found_paths.contains(&"/datum/axb"), "unexpected /datum/axb: {found_paths:?}");
+        assert!(!found_paths.contains(&"/datum/a/b"), "unexpected /datum/a/b: {found_paths:?}");
+
+        let file_out = cmd_file(&conn, &opts, "test.dm").unwrap();
+        let file_json: serde_json::Value = serde_json::from_str(&file_out).unwrap();
+        assert_eq!(file_json["file"], "code/test.dm");
+    }
+
+    #[test]
+    fn bug_m3_find_filters_before_limit_override_loc_and_suffix_recall() {
+        let mut bulk = String::new();
+        for i in 0..310 {
+            bulk.push_str(&format!("/datum/reagent/r{i:03}\n"));
+        }
+        let mut act_bulk = String::new();
+        for i in 0..10 {
+            act_bulk.push_str(&format!("/datum/act_dir/proc/f{i}()\n\treturn 1\n"));
+        }
+        let (dir, _db, conn) = build_fixture(
+            "m3_find",
+            &[
+                ("code/bulk.dm", &bulk),
+                ("code/act_dir/bulk.dm", &act_bulk),
+                (
+                    "code/base.dm",
+                    "#define DUP_M 1\n\n/datum/ov/proc/act()\n\treturn 1\n#undef DUP_M\n",
+                ),
+                (
+                    "code/chem.dm",
+                    "/datum/x/proc/acid_act()\n\treturn 1\n",
+                ),
+                (
+                    "modular/extra.dm",
+                    "#define REAGENT_ONLY 1\n",
+                ),
+                (
+                    "modular/override.dm",
+                    "\n\n\n\n\n\n\n\n\n\n#define DUP_M 2\n\n/datum/ov/act()\n\treturn 2\n",
+                ),
+            ],
+        );
+        let opts = QueryOpts {
+            root: &dir.0,
+            json: true,
+            max_tokens: 4000,
+            fold_macros: &[],
+        };
+
+        // 1. Filter before LIMIT (kind + file)
+        let by_kind = cmd_find(&conn, &opts, "reagent", Some(SymbolKind::Macro), None, 30).unwrap();
+        let bk: serde_json::Value = serde_json::from_str(&by_kind).unwrap();
+        assert!(
+            bk["items"].as_array().unwrap().iter().any(|v| v["name"] == "REAGENT_ONLY"),
+            "expected REAGENT_ONLY with --kind macro: {by_kind}"
+        );
+
+        let by_file = cmd_find(&conn, &opts, "reagent", None, Some("modular/"), 30).unwrap();
+        let bf: serde_json::Value = serde_json::from_str(&by_file).unwrap();
+        assert!(
+            bf["items"].as_array().unwrap().iter().any(|v| v["name"] == "REAGENT_ONLY"),
+            "expected REAGENT_ONLY with --file modular/: {by_file}"
+        );
+
+        // 2. Override file and line must match
+        let dup_m = cmd_find(&conn, &opts, "DUP_M", Some(SymbolKind::Macro), None, 10).unwrap();
+        let dm_j: serde_json::Value = serde_json::from_str(&dup_m).unwrap();
+        let dm_item = &dm_j["items"][0];
+        assert_eq!(dm_item["file"], "modular/override.dm");
+        assert_eq!(dm_item["line"], 11);
+
+        let ov_p = cmd_find(&conn, &opts, "act", Some(SymbolKind::Proc), None, 20).unwrap();
+        let ov_j: serde_json::Value = serde_json::from_str(&ov_p).unwrap();
+        let ov_item = ov_j["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["path"] == "/datum/ov/proc/act")
+            .expect("expected /datum/ov/proc/act");
+        assert_eq!(ov_item["file"], "modular/override.dm");
+        assert_eq!(ov_item["line"], 13);
+
+        // 3. FTS5 full quota must not block underscore suffix recall
+        let suf = cmd_find(&conn, &opts, "act", Some(SymbolKind::Proc), None, 5).unwrap();
+        let suf_j: serde_json::Value = serde_json::from_str(&suf).unwrap();
+        assert!(
+            suf_j["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["path"] == "/datum/x/proc/acid_act"),
+            "expected acid_act in suffix recall: {suf}"
+        );
+    }
+
+    #[test]
+    fn bug_m5_json_contract_ambiguity_missing_budget_and_schema() {
+        let mut macros_src = String::new();
+        for i in 0..30 {
+            macros_src.push_str(&format!("#define BIG_MACRO_{i:02} {i}\n"));
+        }
+        let (dir, db_path, conn) = build_fixture(
+            "m5_json",
+            &[
+                (
+                    "code/a.dm",
+                    &format!(
+                        "{macros_src}/datum/dup\n/obj/dup\n/datum/unique_ok\n#define REM 2.5\n"
+                    ),
+                ),
+            ],
+        );
+        let jopts = QueryOpts {
+            root: &dir.0,
+            json: true,
+            max_tokens: 2000,
+            fold_macros: &[],
+        };
+
+        // cmd_proc --json missing
+        let proc_miss = cmd_proc(&conn, &jopts, &["no_such_proc".to_owned()], None, None, false, false, false, false).unwrap();
+        let pm: serde_json::Value = serde_json::from_str(&proc_miss).expect("cmd_proc missing must be valid JSON");
+        assert_eq!(pm["items"].as_array().unwrap().len(), 0);
+        assert_eq!(pm["missing"], serde_json::json!(["no_such_proc"]));
+
+        // cmd_type --json ambiguous only
+        let ty_amb = cmd_type(&conn, &jopts, &["dup".to_owned()], false, true, true).unwrap();
+        let ta: serde_json::Value = serde_json::from_str(&ty_amb).expect("cmd_type ambiguous must be valid JSON");
+        assert!(!ta["ambiguous"].as_array().unwrap_or(&vec![]).is_empty());
+
+        // cmd_type --json mixed hit + ambiguous
+        let ty_mix = cmd_type(&conn, &jopts, &["unique_ok".to_owned(), "dup".to_owned()], false, true, true).unwrap();
+        let tm: serde_json::Value = serde_json::from_str(&ty_mix).unwrap();
+        assert_eq!(tm["items"].as_array().unwrap().len(), 1);
+        assert!(!tm["ambiguous"].as_array().unwrap_or(&vec![]).is_empty());
+
+        // cmd_children --json ambiguous
+        let ch_amb = cmd_children(&conn, &jopts, "dup", None).unwrap();
+        let ca: serde_json::Value = serde_json::from_str(&ch_amb).expect("cmd_children ambiguous must be valid JSON");
+        assert!(!ca["ambiguous"].as_array().unwrap_or(&vec![]).is_empty());
+
+        // cmd_macro --json preserves missing
+        let mac = cmd_macro(&conn, &jopts, &["REM".to_owned(), "MISSING_MACRO".to_owned()]).unwrap();
+        let mc: serde_json::Value = serde_json::from_str(&mac).unwrap();
+        assert_eq!(mc["missing"], serde_json::json!(["MISSING_MACRO"]));
+
+        // cmd_file --json obeys max_tokens and is compact
+        let tight = QueryOpts {
+            root: &dir.0,
+            json: true,
+            max_tokens: 60,
+            fold_macros: &[],
+        };
+        let fout = cmd_file(&conn, &tight, "code/a.dm").unwrap();
+        assert!(!fout.contains("\n  "), "expected compact JSON, got:\n{fout}");
+        let fj: serde_json::Value = serde_json::from_str(&fout).expect("valid JSON");
+        assert_eq!(fj["truncated"], true);
+        assert!(fj["shown"].as_u64().unwrap() < 30);
+        assert!(estimate_tokens(&fout) <= 60, "cmd_file --json exceeded budget: {} tok", estimate_tokens(&fout));
+
+        // pack_json_items is compact and obeys max_tokens
+        let items: Vec<String> = (0..20).map(|i| format!("item_value_{i:02}")).collect();
+        let packed = pack_json_items(items, 80).unwrap();
+        let pj: serde_json::Value = serde_json::from_str(&packed).unwrap();
+        assert_eq!(pj["truncated"], true);
+        assert!(!packed.contains("\n  "), "expected compact JSON, got:\n{packed}");
+        assert!(estimate_tokens(&packed) <= 80, "pack_json_items exceeded budget: {} tok", estimate_tokens(&packed));
+
+        // cmd_status --json counts are integers
+        let st = cmd_status(&conn, &jopts, &db_path).unwrap();
+        let sj: serde_json::Value = serde_json::from_str(&st).unwrap();
+        for key in ["files", "types", "procs", "vars", "macros", "refs"] {
+            assert!(sj[key].is_u64(), "status field {key} must be integer, got {}", sj[key]);
+        }
+    }
+
+    #[test]
+    fn bug_m6_status_reports_git_dirty() {
+        let (dir, db_path, _conn) = build_fixture("m6_dirty", &[("code/a.dm", "/datum/a\n")]);
+        let run_git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir.0)
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .status()
+                .expect("git available");
+            assert!(st.success(), "git {args:?} failed");
+        };
+        run_git(&["init"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+        run_git(&["add", "test.dme", "code/a.dm"]);
+        run_git(&["commit", "-m", "init"]);
+
+        // Rebuild so recorded head_commit matches git HEAD.
+        build_index(&dir.0, None, &db_path).unwrap();
+        let conn = open_readonly(&db_path).unwrap();
+        let jopts = QueryOpts {
+            root: &dir.0,
+            json: true,
+            max_tokens: 2000,
+            fold_macros: &[],
+        };
+        let topts = QueryOpts {
+            root: &dir.0,
+            json: false,
+            max_tokens: 2000,
+            fold_macros: &[],
+        };
+        let clean: serde_json::Value = serde_json::from_str(&cmd_status(&conn, &jopts, &db_path).unwrap()).unwrap();
+        assert_eq!(clean["dirty"], false);
+
+        fs::write(dir.0.join("code/a.dm"), "/datum/a\n/datum/b\n").unwrap();
+        let dirty_j: serde_json::Value = serde_json::from_str(&cmd_status(&conn, &jopts, &db_path).unwrap()).unwrap();
+        assert_eq!(dirty_j["dirty"], true);
+        let dirty_t = cmd_status(&conn, &topts, &db_path).unwrap();
+        assert!(dirty_t.contains("dirty=true"), "expected dirty=true in:\n{dirty_t}");
+    }
+
+    #[test]
+    fn bug_m7_uninit_var_override_decl_lowercase_macros_and_var_refs() {
+        let (dir, _db, conn) = build_fixture(
+            "m7_semantics",
+            &[
+                (
+                    "code/base.dm",
+                    concat!(
+                        "#define span_warning(t) t\n",
+                        "#define custom_weight 10\n",
+                        "#define VAR_ONLY_MACRO 5\n",
+                        "/datum/item/alpha\n",
+                        "/datum/item/beta\n",
+                        "/datum/item/gamma\n",
+                        "/datum/vtest\n",
+                        "\tvar/uninit_field\n",
+                        "/datum/box\n",
+                        "\tvar/list/items = list(/datum/item/alpha, /datum/item/beta)\n",
+                        "\tvar/static/list/sitems = list(/datum/item/gamma)\n",
+                        "\tvar/rate = 2 * VAR_ONLY_MACRO\n",
+                        "/datum/box/proc/notify()\n",
+                        "\tvar/m = span_warning(\"hi\")\n",
+                        "\treturn custom_weight\n",
+                    ),
+                ),
+                ("code/type.dm", "/datum/ov_only\n"),
+                ("code/decl.dm", "/datum/ov_only/var/x = 1\n"),
+                ("modular/ov.dm", "/datum/ov_only\n\tx = 2\n"),
+            ],
+        );
+        let opts = QueryOpts {
+            root: &dir.0,
+            json: false,
+            max_tokens: 4000,
+            fold_macros: &[],
+        };
+        let jopts = QueryOpts {
+            root: &dir.0,
+            json: true,
+            max_tokens: 4000,
+            fold_macros: &[],
+        };
+
+        let vtest = cmd_type(&conn, &opts, &["/datum/vtest".to_owned()], false, false, true).unwrap();
+        assert!(vtest.contains("uninit_field"), "expected uninit_field in:\n{vtest}");
+
+        let ov_j: serde_json::Value = serde_json::from_str(
+            &cmd_type(&conn, &jopts, &["/datum/ov_only".to_owned()], false, false, true).unwrap(),
+        )
+        .unwrap();
+        let ov_files: Vec<&str> = ov_j["items"][0]["override_files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(
+            ov_files.contains(&"code/type.dm")
+                && ov_files.contains(&"code/decl.dm")
+                && ov_files.contains(&"modular/ov.dm"),
+            "expected type, declaration, and override files in {ov_files:?}"
+        );
+
+        for (sym, kind) in [
+            ("span_warning", SymbolKind::Macro),
+            ("custom_weight", SymbolKind::Macro),
+            ("VAR_ONLY_MACRO", SymbolKind::Macro),
+            ("/datum/item/alpha", SymbolKind::Type),
+            ("/datum/item/beta", SymbolKind::Type),
+            ("/datum/item/gamma", SymbolKind::Type),
+        ] {
+            let r = cmd_refs(&conn, &opts, sym, Some(kind), None).unwrap();
+            assert!(
+                r.contains("code/base.dm"),
+                "expected ref to {sym} ({kind:?}) in code/base.dm, got:\n{r}"
+            );
+        }
+
+        let proc_out = cmd_proc(&conn, &opts, &["notify".to_owned()], Some("box"), None, true, false, false, false).unwrap();
+        let (_, macros_section) = proc_out
+            .split_once("[macros]")
+            .unwrap_or_else(|| panic!("missing [macros] section in:\n{proc_out}"));
+        assert!(
+            macros_section.contains("span_warning(t) = t"),
+            "expected span_warning in [macros]:\n{macros_section}"
+        );
+        assert!(
+            macros_section.contains("custom_weight = 10"),
+            "expected custom_weight in [macros]:\n{macros_section}"
+        );
+    }
+
+    #[test]
+    fn bug_m8_indexes_and_proc_streaming() {
+        let mut src = String::from("#define USED_MAC 42\n");
+        for i in 0..100 {
+            src.push_str(&format!("#define UNUSED_MAC_{i:03} {i}\n"));
+        }
+        for i in 0..30 {
+            src.push_str(&format!(
+                "/datum/t{i:02}/proc/many_fn()\n\tvar/a = 1\n\tvar/b = 2\n\treturn a + b + USED_MAC\n"
+            ));
+        }
+        let (dir, _db, conn) = build_fixture("m8_perf", &[("code/many.dm", &src)]);
+
+        let plan: String = conn
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT path, line FROM types WHERE file_id = 1 ORDER BY line, path",
+                [],
+                |r| r.get(3),
+            )
+            .unwrap();
+        assert!(plan.contains("USING INDEX idx_types_file"), "query plan did not use idx_types_file: {plan}");
+
+        let tight = QueryOpts {
+            root: &dir.0,
+            json: false,
+            max_tokens: 60,
+            fold_macros: &[],
+        };
+        let (out, stats) = cmd_proc_inner(
+            &conn,
+            &tight,
+            &["many_fn".to_owned()],
+            None,
+            None,
+            true,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(out.contains("[truncated:"), "expected truncation marker:\n{out}");
+        assert!(out.contains("USED_MAC = 42"), "expected USED_MAC definition:\n{out}");
+        assert_eq!(stats.macros_loaded, 1, "expected only USED_MAC loaded, got {}", stats.macros_loaded);
+        assert!(
+            (1..10).contains(&stats.procs_sliced),
+            "expected 1..10 procs sliced, got {}",
+            stats.procs_sliced
+        );
+    }
+
+    #[test]
+    fn bug_m1_truncation_total_for_file_and_type() {
+        let mut macs = String::new();
+        for i in 0..10 {
+            macs.push_str(&format!("#define FM_{i} {i}\n"));
+        }
+        let mut vars = String::from("/datum/many_vars\n");
+        for i in 0..10 {
+            vars.push_str(&format!("\tvar/v_{i} = {i}\n"));
+        }
+        let (dir, _db, conn) = build_fixture("m1_trunc", &[("code/a.dm", &format!("{macs}{vars}"))]);
+        let tight = QueryOpts {
+            root: &dir.0,
+            json: false,
+            max_tokens: 30,
+            fold_macros: &[],
+        };
+        let fout = cmd_file(&conn, &tight, "code/a.dm").unwrap();
+        assert!(fout.contains("/11 shown"), "bad file truncation total:\n{fout}");
+        let tout = cmd_type(&conn, &tight, &["/datum/many_vars".to_owned()], false, false, true).unwrap();
+        assert!(tout.contains("/11 shown"), "bad type truncation total:\n{tout}");
+    }
+
+    #[test]
+    fn bug_m2_override_order_and_leading_slash_ambiguity() {
+        let (dir, _db, conn) = build_fixture(
+            "m2_details",
+            &[
+                (
+                    "code/base.dm",
+                    concat!(
+                        "/datum/sub/item\n",
+                        "/obj/sub/item\n",
+                        "/datum/reagent/proc/on_mob_life(mob/M)\n",
+                        "\treturn 1\n",
+                        "/datum/reagent/heal/on_mob_life(mob/M)\n",
+                        "\t. = ..()\n",
+                        "\treturn 2\n",
+                    ),
+                ),
+                (
+                    "modular/override.dm",
+                    concat!(
+                        "/datum/reagent/heal/on_mob_life(mob/M)\n",
+                        "\t. = ..()\n",
+                        "\treturn 3\n",
+                    ),
+                ),
+            ],
+        );
+        let opts = QueryOpts {
+            root: &dir.0,
+            json: false,
+            max_tokens: 2000,
+            fold_macros: &[],
+        };
+        let proc_out = cmd_proc(
+            &conn,
+            &opts,
+            &["on_mob_life".to_owned()],
+            Some("heal"),
+            None,
+            true,
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        let i_r3 = proc_out.find("return 3").expect("return 3 missing");
+        let i_r2 = proc_out.find("return 2").expect("return 2 missing");
+        let i_r1 = proc_out.find("return 1").expect("return 1 missing");
+        assert!(i_r3 < i_r2 && i_r2 < i_r1, "expected return 3 -> 2 -> 1 order:\n{proc_out}");
+
+        let tight = QueryOpts {
+            root: &dir.0,
+            json: false,
+            max_tokens: 45,
+            fold_macros: &[],
+        };
+        let tight_out = cmd_proc(
+            &conn,
+            &tight,
+            &["on_mob_life".to_owned()],
+            Some("heal"),
+            None,
+            true,
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(tight_out.contains("[truncated:"), "expected truncation:\n{tight_out}");
+        assert!(tight_out.contains("override #1"), "tight budget must keep override #1:\n{tight_out}");
+
+        let ty_amb = cmd_type(&conn, &opts, &["/sub/item".to_owned()], false, true, true).unwrap();
+        assert!(ty_amb.contains("/datum/sub/item") && ty_amb.contains("/obj/sub/item"), "expected ambiguity:\n{ty_amb}");
+        let ch_amb = cmd_children(&conn, &opts, "/sub/item", None).unwrap();
+        assert!(ch_amb.contains("/datum/sub/item") && ch_amb.contains("/obj/sub/item"), "expected ambiguity:\n{ch_amb}");
+    }
+
+    #[test]
+    fn bug_m6_json_trailing_newline_and_not_found_consistency() {
+        let (dir, db_path, conn) = build_fixture(
+            "m6_minor",
+            &[("code/a.dm", "#define M1 1\n/datum/t1\n/datum/t1/proc/p1()\n\treturn M1\n")],
+        );
+        let jopts = QueryOpts {
+            root: &dir.0,
+            json: true,
+            max_tokens: 2000,
+            fold_macros: &[],
+        };
+
+        let outputs = [
+            cmd_status(&conn, &jopts, &db_path).unwrap(),
+            cmd_find(&conn, &jopts, "t1", None, None, 10).unwrap(),
+            cmd_file(&conn, &jopts, "code/a.dm").unwrap(),
+            cmd_type(&conn, &jopts, &["/datum/t1".to_owned()], false, true, true).unwrap(),
+            cmd_proc(&conn, &jopts, &["p1".to_owned()], None, None, false, false, false, false).unwrap(),
+            cmd_macro(&conn, &jopts, &["M1".to_owned()]).unwrap(),
+            cmd_refs(&conn, &jopts, "M1", None, None).unwrap(),
+            cmd_children(&conn, &jopts, "/datum/t1", None).unwrap(),
+        ];
+        for (idx, out) in outputs.iter().enumerate() {
+            assert!(out.ends_with('\n'), "command #{idx} JSON output missing trailing newline: {out:?}");
+            serde_json::from_str::<serde_json::Value>(out).expect("valid JSON");
+        }
+
+        // Not-found consistency across commands
+        for (name, target, out) in [
+            ("type", "/no/such", cmd_type(&conn, &jopts, &["/no/such".to_owned()], false, true, true).unwrap()),
+            ("file", "no_such.dm", cmd_file(&conn, &jopts, "no_such.dm").unwrap()),
+            ("children", "/no/such", cmd_children(&conn, &jopts, "/no/such", None).unwrap()),
+            ("proc", "no_such", cmd_proc(&conn, &jopts, &["no_such".to_owned()], None, None, false, false, false, false).unwrap()),
+            ("macro", "NO_SUCH", cmd_macro(&conn, &jopts, &["NO_SUCH".to_owned()]).unwrap()),
+        ] {
+            assert!(out.ends_with('\n'), "{name} not-found JSON missing trailing newline");
+            let v: serde_json::Value = serde_json::from_str(&out).expect("not-found must return valid JSON");
+            assert_eq!(v["items"], serde_json::json!([]), "{name} items");
+            assert_eq!(v["total"], 0, "{name} total");
+            assert_eq!(v["shown"], 0, "{name} shown");
+            assert_eq!(v["missing"], serde_json::json!([target]), "{name} missing");
+        }
+    }
+}
+

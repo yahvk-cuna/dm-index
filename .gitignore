@@ -1,0 +1,4 @@
+/target
+/result
+*.sqlite*
+.dm-index.sqlite*

@@ -1,0 +1,163 @@
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand, ValueEnum};
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "dm-index",
+    version,
+    about = "Token-efficient DreamMaker (DM) codebase indexer and symbol slicer backed by dreammaker + SQLite"
+)]
+pub struct Cli {
+    /// DM codebase root directory
+    #[arg(long, global = true, default_value = ".")]
+    pub root: PathBuf,
+
+    /// Explicit .dme environment file (defaults to SpacemanDMM.toml or *.dme under --root)
+    #[arg(long, global = true)]
+    pub dme: Option<PathBuf>,
+
+    /// SQLite index path (defaults to <root>/.dm-index.sqlite)
+    #[arg(long, global = true)]
+    pub db: Option<PathBuf>,
+
+    /// Emit structured JSON instead of compact text
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    /// Approximate token budget limit for query output (0 = unlimited)
+    #[arg(long, global = true, default_value_t = 2000)]
+    pub max_tokens: usize,
+
+    /// Fail instead of automatically building/rebuilding stale index
+    #[arg(long, global = true)]
+    pub no_auto_index: bool,
+
+    /// Fold calls to these macros in --code slices (e.g. --fold-macro LANG).
+    /// When the first argument is a string literal key, later arguments are kept (except a lone `null`); otherwise folds to `MACRO(...)`.
+    #[arg(long = "fold-macro", global = true)]
+    pub fold_macros: Vec<String>,
+
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Command {
+    /// Build or rebuild the SQLite index from the DM environment
+    Index {
+        /// Rebuild even if the index matches the current upstream commit/mtime
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// Show index metadata and freshness status
+    Status,
+
+    /// Fuzzy-search types, procs, and macros
+    Find {
+        /// Search query (substring or FTS5 terms)
+        query: String,
+        /// Restrict symbol kind
+        #[arg(long, value_enum)]
+        kind: Option<SymbolKind>,
+        /// Filter by relative file path substring
+        #[arg(long)]
+        file: Option<String>,
+        /// Maximum rows to consider
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+    },
+
+    /// Show compact outline (types, procs, macros) of a single .dm file
+    File {
+        /// File path relative to --root (or unique path suffix)
+        path: String,
+    },
+
+    /// Inspect one or more DM types (inheritance, vars, overrides, procs)
+    Type {
+        /// One or more type paths (/datum/...) or short type names (lidocaine)
+        #[arg(required = true)]
+        targets: Vec<String>,
+        /// Include inherited vars and procs from parent types
+        #[arg(long)]
+        inherited: bool,
+        /// Omit vars section
+        #[arg(long)]
+        no_vars: bool,
+        /// Omit procs section
+        #[arg(long)]
+        no_procs: bool,
+    },
+
+    /// Inspect proc definitions/overrides and optionally slice source code
+    Proc {
+        /// One or more proc names (acid_act) or qualified paths (/mob/.../proc/acid_act)
+        #[arg(required = true)]
+        targets: Vec<String>,
+        /// Filter by owner type path substring
+        #[arg(long)]
+        owner: Option<String>,
+        /// Filter by file path substring
+        #[arg(long)]
+        file: Option<String>,
+        /// Slice and print the proc body from source
+        #[arg(long)]
+        code: bool,
+        /// Include ..() parent proc implementations recursively
+        #[arg(long)]
+        with_parents: bool,
+        /// Omit the referenced [macros] footer in --code output
+        #[arg(long)]
+        no_macros: bool,
+        /// Keep comments and unfolded macros in --code output
+        #[arg(long)]
+        raw: bool,
+    },
+
+    /// Look up one or more #define macros
+    Macro {
+        /// One or more macro names
+        #[arg(required = true)]
+        names: Vec<String>,
+    },
+
+    /// Find references to a type path, proc, or macro/signal
+    Refs {
+        /// Symbol name or type path
+        symbol: String,
+        /// Restrict reference kind
+        #[arg(long, value_enum)]
+        kind: Option<SymbolKind>,
+        /// Filter by file path substring
+        #[arg(long)]
+        file: Option<String>,
+    },
+
+    /// List subtype hierarchy under a type path
+    Children {
+        /// Parent type path (e.g. /datum/reagent/medicine)
+        type_path: String,
+        /// Maximum subtype depth
+        #[arg(long)]
+        depth: Option<usize>,
+    },
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+pub enum SymbolKind {
+    Type,
+    Proc,
+    Macro,
+}
+
+impl SymbolKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SymbolKind::Type => "type",
+            SymbolKind::Proc => "proc",
+            SymbolKind::Macro => "macro",
+        }
+    }
+}

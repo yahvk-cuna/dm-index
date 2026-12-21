@@ -1,0 +1,162 @@
+mod cli;
+mod db;
+mod format;
+mod indexer;
+mod query;
+mod slicer;
+
+use std::process::ExitCode;
+
+use anyhow::{Result, anyhow};
+use clap::Parser;
+
+use crate::cli::{Cli, Command};
+use crate::db::{default_db_path, git_head_commit, git_is_dirty, is_index_stale, open_readonly};
+use crate::indexer::{build_index_with_context, prepare_context};
+use crate::query::{
+    IndexStatusJson, QueryOpts, cmd_children, cmd_file, cmd_find, cmd_macro, cmd_proc, cmd_refs,
+    cmd_status, cmd_type,
+};
+
+fn run() -> Result<()> {
+    let cli = Cli::parse();
+    let root = cli.root.as_path();
+    let db_path = cli.db.clone().unwrap_or_else(|| default_db_path(root));
+
+    if let Command::Index { force } = &cli.command {
+        let (ctx, dme_path) = prepare_context(root, cli.dme.as_deref())?;
+        if !force && !is_index_stale(&db_path, root, &dme_path)? {
+            if cli.json {
+                let conn = open_readonly(&db_path)?;
+                let opts = QueryOpts {
+                    root,
+                    json: true,
+                    max_tokens: cli.max_tokens,
+                    fold_macros: &cli.fold_macros,
+                };
+                print!("{}", cmd_status(&conn, &opts, &db_path)?);
+            } else {
+                println!("index up-to-date: {}", db_path.display());
+            }
+            return Ok(());
+        }
+        let stats = build_index_with_context(ctx, dme_path, root, &db_path)?;
+        if cli.json {
+            let head = git_head_commit(root).unwrap_or_default();
+            let status = IndexStatusJson {
+                db: db_path.display().to_string(),
+                dme: stats.dme_rel,
+                stale: false,
+                dirty: git_is_dirty(root).unwrap_or(false),
+                recorded_head: head.clone(),
+                current_head: head,
+                db_bytes: stats.db_bytes,
+                files: stats.file_count as u64,
+                types: stats.type_count as u64,
+                procs: stats.proc_count as u64,
+                vars: stats.var_count as u64,
+                macros: stats.macro_count as u64,
+                refs: stats.ref_count as u64,
+                rebuilt: Some(true),
+                elapsed_ms: Some(stats.elapsed_ms),
+            };
+            println!("{}", serde_json::to_string(&status)?);
+        } else {
+            println!(
+                "indexed {} in {}ms ({:.2} MB): {} files, {} types, {} procs, {} vars, {} macros, {} refs",
+                stats.dme_rel,
+                stats.elapsed_ms,
+                stats.db_bytes as f64 / (1024.0 * 1024.0),
+                stats.file_count,
+                stats.type_count,
+                stats.proc_count,
+                stats.var_count,
+                stats.macro_count,
+                stats.ref_count
+            );
+        }
+        return Ok(());
+    }
+
+    // Auto-build or refresh stale index for query commands unless --no-auto-index or status.
+    if !matches!(cli.command, Command::Status) {
+        let (ctx, dme_path) = prepare_context(root, cli.dme.as_deref())?;
+        if is_index_stale(&db_path, root, &dme_path)? {
+            if cli.no_auto_index {
+                return Err(anyhow!(
+                    "index missing or stale at {} (run `dm-index index`)",
+                    db_path.display()
+                ));
+            }
+            eprintln!("dm-index: building index at {}...", db_path.display());
+            let stats = build_index_with_context(ctx, dme_path, root, &db_path)?;
+            eprintln!(
+                "dm-index: indexed {} ({} types, {} procs, {} macros) in {}ms",
+                stats.dme_rel, stats.type_count, stats.proc_count, stats.macro_count, stats.elapsed_ms
+            );
+        }
+    } else if !db_path.exists() {
+        return Err(anyhow!("index not found at {}", db_path.display()));
+    }
+
+    let conn = open_readonly(&db_path)?;
+    let opts = QueryOpts {
+        root,
+        json: cli.json,
+        max_tokens: cli.max_tokens,
+        fold_macros: &cli.fold_macros,
+    };
+
+    let output = match &cli.command {
+        Command::Index { .. } => unreachable!(),
+        Command::Status => cmd_status(&conn, &opts, &db_path)?,
+        Command::Find {
+            query,
+            kind,
+            file,
+            limit,
+        } => cmd_find(&conn, &opts, query, *kind, file.as_deref(), *limit)?,
+        Command::File { path } => cmd_file(&conn, &opts, path)?,
+        Command::Type {
+            targets,
+            inherited,
+            no_vars,
+            no_procs,
+        } => cmd_type(&conn, &opts, targets, *inherited, *no_vars, *no_procs)?,
+        Command::Proc {
+            targets,
+            owner,
+            file,
+            code,
+            with_parents,
+            no_macros,
+            raw,
+        } => cmd_proc(
+            &conn,
+            &opts,
+            targets,
+            owner.as_deref(),
+            file.as_deref(),
+            *code,
+            *with_parents,
+            *no_macros,
+            *raw,
+        )?,
+        Command::Macro { names } => cmd_macro(&conn, &opts, names)?,
+        Command::Refs { symbol, kind, file } => {
+            cmd_refs(&conn, &opts, symbol, *kind, file.as_deref())?
+        }
+        Command::Children { type_path, depth } => cmd_children(&conn, &opts, type_path, *depth)?,
+    };
+
+    print!("{output}");
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    if let Err(err) = run() {
+        eprintln!("error: {err:#}");
+        return ExitCode::from(1);
+    }
+    ExitCode::SUCCESS
+}
