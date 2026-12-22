@@ -1893,49 +1893,24 @@ mod tests {
     use crate::db::open_readonly;
     use crate::indexer::build_index;
     use indoc::indoc;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    struct TempDir(std::path::PathBuf);
-
-    impl TempDir {
-        fn new(name: &str) -> Self {
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!("dm_index_qtest_{name}_{nanos}_{seq}"));
-            fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
 
     fn build_fixture(
-        name: &str,
+        _name: &str,
         files: &[(&str, &str)],
-    ) -> (TempDir, std::path::PathBuf, Connection) {
-        let dir = TempDir::new(name);
+    ) -> (tempfile::TempDir, std::path::PathBuf, Connection) {
+        let dir = tempfile::tempdir().expect("create temp dir");
         let mut dme = String::new();
         for (rel, content) in files {
-            let p = dir.0.join(rel);
+            let p = dir.path().join(rel);
             if let Some(parent) = p.parent() {
                 fs::create_dir_all(parent).unwrap();
             }
             fs::write(p, content).unwrap();
             dme.push_str(&format!("#include \"{}\"\n", rel.replace('/', "\\")));
         }
-        fs::write(dir.0.join("test.dme"), dme).unwrap();
-        let db_path = dir.0.join(".dm-index.sqlite");
-        build_index(&dir.0, None, &db_path).expect("build_index succeeds");
+        fs::write(dir.path().join("test.dme"), dme).unwrap();
+        let db_path = dir.path().join(".dm-index.sqlite");
+        build_index(dir.path(), None, &db_path).expect("build_index succeeds");
         let conn = open_readonly(&db_path).unwrap();
         (dir, db_path, conn)
     }
@@ -2014,7 +1989,7 @@ mod tests {
 
         let fold = vec!["LANG".to_owned()];
         let opts = QueryOpts {
-            root: &dir.0,
+            root: dir.path(),
             json: false,
             max_tokens: 2000,
             fold_macros: &fold,
@@ -2070,7 +2045,7 @@ mod tests {
         assert!(children_out.contains("/datum/reagent/medicine/heal"));
 
         let tight_opts = QueryOpts {
-            root: &dir.0,
+            root: dir.path(),
             json: false,
             max_tokens: 15,
             fold_macros: &fold,
@@ -2079,7 +2054,7 @@ mod tests {
         assert!(trunc_out.contains("[truncated:"));
 
         let json_opts = QueryOpts {
-            root: &dir.0,
+            root: dir.path(),
             json: true,
             max_tokens: 2000,
             fold_macros: &fold,
@@ -2116,7 +2091,7 @@ mod tests {
             )],
         );
         let opts = QueryOpts {
-            root: &dir.0,
+            root: dir.path(),
             json: false,
             max_tokens: 2000,
             fold_macros: &[],
@@ -2190,13 +2165,13 @@ mod tests {
             ],
         );
         let opts = QueryOpts {
-            root: &dir.0,
+            root: dir.path(),
             json: false,
             max_tokens: 4000,
             fold_macros: &[],
         };
         let jopts = QueryOpts {
-            root: &dir.0,
+            root: dir.path(),
             json: true,
             max_tokens: 4000,
             fold_macros: &[],
@@ -2250,7 +2225,7 @@ mod tests {
             ],
         );
         let opts = QueryOpts {
-            root: &dir.0,
+            root: dir.path(),
             json: false,
             max_tokens: 2000,
             fold_macros: &[],
@@ -2276,7 +2251,7 @@ mod tests {
         );
 
         let tight = QueryOpts {
-            root: &dir.0,
+            root: dir.path(),
             json: false,
             max_tokens: 45,
             fold_macros: &[],
@@ -2318,7 +2293,7 @@ mod tests {
         );
         let fold = vec!["LANG".to_owned()];
         let opts = QueryOpts {
-            root: &dir.0,
+            root: dir.path(),
             json: false,
             max_tokens: 2000,
             fold_macros: &fold,
@@ -2386,7 +2361,7 @@ mod tests {
         let (dir, _db, conn) = build_fixture("proc_streaming", &[("code/many.dm", &src)]);
 
         let tight = QueryOpts {
-            root: &dir.0,
+            root: dir.path(),
             json: false,
             max_tokens: 60,
             fold_macros: &[],
@@ -2427,7 +2402,7 @@ mod tests {
             )],
         );
         let json_opts = QueryOpts {
-            root: &dir.0,
+            root: dir.path(),
             json: true,
             max_tokens: 2000,
             fold_macros: &[],
@@ -2453,7 +2428,7 @@ mod tests {
         assert_eq!(depth1_paths, vec!["/datum/a/b", "/datum/a/c"]);
 
         let txt_opts = QueryOpts {
-            root: &dir.0,
+            root: dir.path(),
             json: false,
             max_tokens: 2000,
             fold_macros: &[],
@@ -2495,7 +2470,7 @@ mod tests {
             ],
         );
         let opts = QueryOpts {
-            root: &dir.0,
+            root: dir.path(),
             json: true,
             max_tokens: 4000,
             fold_macros: &[],
@@ -2561,7 +2536,7 @@ mod tests {
             ],
         );
         let opts = QueryOpts {
-            root: &dir.0,
+            root: dir.path(),
             json: true,
             max_tokens: 2000,
             fold_macros: &[],
@@ -2601,7 +2576,7 @@ mod tests {
             &[("code/items.dm", "/datum/sub/item\n/obj/sub/item\n")],
         );
         let opts = QueryOpts {
-            root: &dir.0,
+            root: dir.path(),
             json: false,
             max_tokens: 2000,
             fold_macros: &[],
@@ -2642,7 +2617,7 @@ mod tests {
             )],
         );
         let opts = QueryOpts {
-            root: &dir.0,
+            root: dir.path(),
             json: false,
             max_tokens: 4000,
             fold_macros: &[],
@@ -2691,22 +2666,22 @@ mod tests {
     #[test]
     fn status_reports_git_clean_and_dirty_worktree() {
         let (dir, db_path, _conn) = build_fixture("status_dirty", &[("code/a.dm", "/datum/a\n")]);
-        run_git(&dir.0, &["init"]);
-        run_git(&dir.0, &["config", "user.email", "test@example.com"]);
-        run_git(&dir.0, &["config", "user.name", "Test"]);
-        run_git(&dir.0, &["add", "test.dme", "code/a.dm"]);
-        run_git(&dir.0, &["commit", "-m", "init"]);
+        run_git(dir.path(), &["init"]);
+        run_git(dir.path(), &["config", "user.email", "test@example.com"]);
+        run_git(dir.path(), &["config", "user.name", "Test"]);
+        run_git(dir.path(), &["add", "test.dme", "code/a.dm"]);
+        run_git(dir.path(), &["commit", "-m", "init"]);
 
-        build_index(&dir.0, None, &db_path).unwrap();
+        build_index(dir.path(), None, &db_path).unwrap();
         let conn = open_readonly(&db_path).unwrap();
         let jopts = QueryOpts {
-            root: &dir.0,
+            root: dir.path(),
             json: true,
             max_tokens: 2000,
             fold_macros: &[],
         };
         let topts = QueryOpts {
-            root: &dir.0,
+            root: dir.path(),
             json: false,
             max_tokens: 2000,
             fold_macros: &[],
@@ -2716,7 +2691,7 @@ mod tests {
             serde_json::from_str(&cmd_status(&conn, &jopts, &db_path).unwrap()).unwrap();
         assert_eq!(clean["dirty"], false);
 
-        fs::write(dir.0.join("code/a.dm"), "/datum/a\n/datum/b\n").unwrap();
+        fs::write(dir.path().join("code/a.dm"), "/datum/a\n/datum/b\n").unwrap();
         let dirty_j: serde_json::Value =
             serde_json::from_str(&cmd_status(&conn, &jopts, &db_path).unwrap()).unwrap();
         assert_eq!(dirty_j["dirty"], true);
@@ -2737,7 +2712,7 @@ mod tests {
         let (dir, _db, conn) =
             build_fixture("truncation_totals", &[("code/a.dm", &format!("{macs}{vars}"))]);
         let tight = QueryOpts {
-            root: &dir.0,
+            root: dir.path(),
             json: false,
             max_tokens: 30,
             fold_macros: &[],
@@ -2765,7 +2740,7 @@ mod tests {
             )],
         );
         let jopts = QueryOpts {
-            root: &dir.0,
+            root: dir.path(),
             json: true,
             max_tokens: 2000,
             fold_macros: &[],
@@ -2872,7 +2847,7 @@ mod tests {
         assert_eq!(mc["missing"], serde_json::json!(["MISSING_MACRO"]));
 
         let tight = QueryOpts {
-            root: &dir.0,
+            root: dir.path(),
             json: true,
             max_tokens: 60,
             fold_macros: &[],

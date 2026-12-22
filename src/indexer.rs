@@ -169,19 +169,20 @@ pub fn build_index_with_context(
     }
 
     // Prepare atomic temp database.
-    if let Some(parent) = db_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create dir {}", parent.display()))?;
-    }
-    let tmp_db = db_path.with_extension("sqlite.tmp");
-    if tmp_db.exists() {
-        let _ = fs::remove_file(&tmp_db);
-    }
+    let db_parent = db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(db_parent)
+        .with_context(|| format!("failed to create dir {}", db_parent.display()))?;
+    let tmp_db = tempfile::Builder::new()
+        .prefix(".dm-index-")
+        .suffix(".sqlite.tmp")
+        .tempfile_in(db_parent)
+        .with_context(|| format!("failed to create temp db in {}", db_parent.display()))?;
 
-    let mut conn = Connection::open(&tmp_db)
-        .with_context(|| format!("failed to create temp db {}", tmp_db.display()))?;
+    let mut conn = Connection::open(tmp_db.path())
+        .with_context(|| format!("failed to open temp db {}", tmp_db.path().display()))?;
     conn.execute_batch(
         "PRAGMA journal_mode = OFF;
          PRAGMA synchronous = OFF;
@@ -576,8 +577,9 @@ pub fn build_index_with_context(
     conn.execute_batch("PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL;")?;
     drop(conn);
 
-    fs::rename(&tmp_db, db_path)
-        .with_context(|| format!("failed to move {} to {}", tmp_db.display(), db_path.display()))?;
+    tmp_db
+        .persist(db_path)
+        .map_err(|e| anyhow!("failed to persist temp db to {}: {}", db_path.display(), e.error))?;
     let db_bytes = fs::metadata(db_path).map(|m| m.len()).unwrap_or(0);
 
     Ok(IndexStats {

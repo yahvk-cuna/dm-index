@@ -207,30 +207,9 @@ pub fn create_indexes(conn: &Connection) -> Result<()> {
 mod tests {
     use super::*;
     use crate::indexer::build_index;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
 
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(name: &str) -> Self {
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!("dm_index_db_test_{name}_{nanos}_{seq}"));
-            fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
+    fn temp_dir() -> tempfile::TempDir {
+        tempfile::tempdir().expect("create temp dir")
     }
 
     fn run_git(dir: &Path, args: &[&str]) {
@@ -250,15 +229,15 @@ mod tests {
 
     #[test]
     fn open_readonly_rejects_missing_file_and_writes() {
-        let dir = TempDir::new("ro_missing");
-        let missing = dir.0.join("does_not_exist.sqlite");
+        let dir = temp_dir();
+        let missing = dir.path().join("does_not_exist.sqlite");
         assert!(open_readonly(&missing).is_err());
         assert!(!missing.exists(), "open_readonly must not create missing file");
 
-        fs::write(dir.0.join("a.dm"), "/datum/foo\n").unwrap();
-        fs::write(dir.0.join("a.dme"), "#include \"a.dm\"\n").unwrap();
-        let db_path = dir.0.join("existing.sqlite");
-        build_index(&dir.0, None, &db_path).unwrap();
+        fs::write(dir.path().join("a.dm"), "/datum/foo\n").unwrap();
+        fs::write(dir.path().join("a.dme"), "#include \"a.dm\"\n").unwrap();
+        let db_path = dir.path().join("existing.sqlite");
+        build_index(dir.path(), None, &db_path).unwrap();
         let ro = open_readonly(&db_path).unwrap();
         assert!(
             ro.execute("CREATE TABLE ro_check (x INT)", []).is_err(),
@@ -268,67 +247,67 @@ mod tests {
 
     #[test]
     fn is_index_stale_detects_missing_db_and_root_switch() {
-        let root_a = TempDir::new("root_a");
-        let root_b = TempDir::new("root_b");
-        fs::write(root_a.0.join("a.dm"), "/datum/foo\n").unwrap();
-        let dme_a = root_a.0.join("a.dme");
+        let root_a = temp_dir();
+        let root_b = temp_dir();
+        fs::write(root_a.path().join("a.dm"), "/datum/foo\n").unwrap();
+        let dme_a = root_a.path().join("a.dme");
         fs::write(&dme_a, "#include \"a.dm\"\n").unwrap();
 
-        let db_path = root_a.0.join("idx.sqlite");
+        let db_path = root_a.path().join("idx.sqlite");
         assert!(
-            is_index_stale(&db_path, &root_a.0, &dme_a).unwrap(),
+            is_index_stale(&db_path, root_a.path(), &dme_a).unwrap(),
             "missing db must be stale"
         );
 
-        build_index(&root_a.0, None, &db_path).unwrap();
+        build_index(root_a.path(), None, &db_path).unwrap();
 
         assert!(
-            !is_index_stale(&db_path, &root_a.0, &dme_a).unwrap(),
+            !is_index_stale(&db_path, root_a.path(), &dme_a).unwrap(),
             "same --root must be fresh"
         );
         assert!(
-            is_index_stale(&db_path, &root_b.0, &dme_a).unwrap(),
+            is_index_stale(&db_path, root_b.path(), &dme_a).unwrap(),
             "switching --root must mark index stale"
         );
     }
 
     #[test]
     fn is_index_stale_detects_git_head_change() {
-        let dir = TempDir::new("git_head");
-        fs::write(dir.0.join("a.dm"), "/datum/foo\n").unwrap();
-        let dme = dir.0.join("a.dme");
+        let dir = temp_dir();
+        fs::write(dir.path().join("a.dm"), "/datum/foo\n").unwrap();
+        let dme = dir.path().join("a.dme");
         fs::write(&dme, "#include \"a.dm\"\n").unwrap();
 
-        run_git(&dir.0, &["init"]);
-        run_git(&dir.0, &["config", "user.email", "test@example.com"]);
-        run_git(&dir.0, &["config", "user.name", "Test"]);
-        run_git(&dir.0, &["add", "a.dme", "a.dm"]);
-        run_git(&dir.0, &["commit", "-m", "initial"]);
+        run_git(dir.path(), &["init"]);
+        run_git(dir.path(), &["config", "user.email", "test@example.com"]);
+        run_git(dir.path(), &["config", "user.name", "Test"]);
+        run_git(dir.path(), &["add", "a.dme", "a.dm"]);
+        run_git(dir.path(), &["commit", "-m", "initial"]);
 
-        let db_path = dir.0.join("idx.sqlite");
-        build_index(&dir.0, None, &db_path).unwrap();
+        let db_path = dir.path().join("idx.sqlite");
+        build_index(dir.path(), None, &db_path).unwrap();
         assert!(
-            !is_index_stale(&db_path, &dir.0, &dme).unwrap(),
+            !is_index_stale(&db_path, dir.path(), &dme).unwrap(),
             "index built at current HEAD must be fresh"
         );
 
-        fs::write(dir.0.join("a.dm"), "/datum/foo\n/datum/bar\n").unwrap();
-        run_git(&dir.0, &["add", "a.dm"]);
-        run_git(&dir.0, &["commit", "-m", "add bar"]);
+        fs::write(dir.path().join("a.dm"), "/datum/foo\n/datum/bar\n").unwrap();
+        run_git(dir.path(), &["add", "a.dm"]);
+        run_git(dir.path(), &["commit", "-m", "add bar"]);
 
         assert!(
-            is_index_stale(&db_path, &dir.0, &dme).unwrap(),
+            is_index_stale(&db_path, dir.path(), &dme).unwrap(),
             "advancing git HEAD must mark index stale"
         );
     }
 
     #[test]
     fn schema_indexes_support_file_lookup() {
-        let dir = TempDir::new("schema_idx");
-        fs::write(dir.0.join("a.dm"), "/datum/foo\n/datum/bar\n").unwrap();
-        fs::write(dir.0.join("a.dme"), "#include \"a.dm\"\n").unwrap();
-        let db_path = dir.0.join("idx.sqlite");
-        build_index(&dir.0, None, &db_path).unwrap();
+        let dir = temp_dir();
+        fs::write(dir.path().join("a.dm"), "/datum/foo\n/datum/bar\n").unwrap();
+        fs::write(dir.path().join("a.dme"), "#include \"a.dm\"\n").unwrap();
+        let db_path = dir.path().join("idx.sqlite");
+        build_index(dir.path(), None, &db_path).unwrap();
 
         let conn = open_readonly(&db_path).unwrap();
         let plan: String = conn

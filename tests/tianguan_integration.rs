@@ -1,38 +1,31 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use indoc::indoc;
 use serde_json::Value;
 
-static REPO_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-struct TempRepo(PathBuf);
+struct TempRepo(tempfile::TempDir);
 
 impl TempRepo {
     fn new(name: &str) -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let seq = REPO_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("dm_index_it_{name}_{nanos}_{seq}"));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("dm_index_it_{name}_"))
+            .tempdir()
+            .expect("create temp repo");
         Self(dir)
     }
 
     fn path(&self) -> &Path {
-        &self.0
+        self.0.path()
     }
 
     fn db_path(&self) -> PathBuf {
-        self.0.join(".dm-index.sqlite")
+        self.0.path().join(".dm-index.sqlite")
     }
 
     fn write_file(&self, rel: &str, content: &str) {
-        let full = self.0.join(rel);
+        let full = self.0.path().join(rel);
         if let Some(parent) = full.parent() {
             fs::create_dir_all(parent).unwrap();
         }
@@ -50,7 +43,7 @@ impl TempRepo {
     fn run_git(&self, args: &[&str]) {
         let output = Command::new("git")
             .arg("-C")
-            .arg(&self.0)
+            .arg(self.0.path())
             .args(["-c", "commit.gpgsign=false"])
             .args(args)
             .output()
@@ -60,12 +53,6 @@ impl TempRepo {
             "git {args:?} failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-    }
-}
-
-impl Drop for TempRepo {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
