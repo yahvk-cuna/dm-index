@@ -2976,27 +2976,18 @@ pub fn cmd_refs(
         return Ok(format!("no refs found for '{sym}'\n"));
     }
 
-    // Group compactly by file.
-    let mut by_file: BTreeMap<String, Vec<RefOut>> = BTreeMap::new();
-    for r in rows {
-        by_file.entry(r.file.clone()).or_default().push(r);
-    }
-
-    let total_files = by_file.len();
+    let total_refs = rows.len();
     let mut budget = TokenBudget::new(opts.max_tokens);
-    budget.set_total(total_files);
-    for (file, entries) in by_file {
-        let details = entries
-            .iter()
-            .map(|e| match (&e.from_owner, &e.from_proc) {
-                (Some(o), Some(p)) if !o.is_empty() => format!("{}:{o}/{p}", e.line),
-                (_, Some(p)) => format!("{}:{p}", e.line),
-                _ => e.line.to_string(),
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        let block = format!("{file} ({}) -> {details}\n", entries.len());
-        if !budget.try_push_item(&block) {
+    budget.set_total(total_refs);
+    for r in rows {
+        let loc = format!("[{}:{}]", r.file, r.line);
+        let line = match (&r.from_owner, &r.from_proc) {
+            (Some(o), Some(p)) if !o.is_empty() => format!("{o}/{p}  {loc}\n"),
+            (_, Some(p)) => format!("{p}  {loc}\n"),
+            (Some(o), None) if !o.is_empty() => format!("{o}  {loc}\n"),
+            _ => format!("{loc}\n"),
+        };
+        if !budget.try_push_item(&line) {
             break;
         }
     }
@@ -4810,13 +4801,13 @@ mod tests {
         let out = cmd_refs(&conn, &opts, "overdose_threshold", Some(RefKind::Var), None).unwrap();
         // Unscoped member var in on_mob_add (line 4), NOT type var decl/override (lines 2, 6).
         assert!(
-            out.contains("code/reagents.dm (1) -> 4:/datum/reagent/on_mob_add"),
+            out.contains("/datum/reagent/on_mob_add  [code/reagents.dm:4]"),
             "expected only proc body usage in reagents.dm:\n{out}"
         );
         // Scoped R.overdose_threshold & static /datum/reagent::overdose_threshold (line 3),
         // NOT local var `overdose_threshold` on line 4.
         assert!(
-            out.contains("code/holder.dm (1) -> 3:/datum/holder/tick"),
+            out.contains("/datum/holder/tick  [code/holder.dm:3]"),
             "expected only member/static usage on line 3 in holder.dm:\n{out}"
         );
     }
