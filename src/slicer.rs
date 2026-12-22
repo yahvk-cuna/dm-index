@@ -18,18 +18,23 @@ pub struct SpanToken {
     pub start_byte: usize,
     pub end_byte: usize,
     pub start_line: usize,
-    pub end_line: usize,
 }
 
 pub struct LexedSource {
     source: String,
+    line_starts: Vec<usize>,
     tokens: Vec<SpanToken>,
 }
 
 impl LexedSource {
     pub fn new(source: String) -> Self {
-        let tokens = lex_tokens(&source);
-        Self { source, tokens }
+        let line_starts = build_line_starts(&source);
+        let tokens = lex_tokens_with_starts(&source, &line_starts);
+        Self {
+            source,
+            line_starts,
+            tokens,
+        }
     }
 }
 
@@ -64,6 +69,13 @@ pub fn lex_tokens(source: &str) -> Vec<SpanToken> {
         return Vec::new();
     }
     let line_starts = build_line_starts(source);
+    lex_tokens_with_starts(source, &line_starts)
+}
+
+fn lex_tokens_with_starts(source: &str, line_starts: &[usize]) -> Vec<SpanToken> {
+    if source.is_empty() {
+        return Vec::new();
+    }
     let len = source.len();
     let mut ctx = dm::Context::default();
     ctx.set_print_severity(None);
@@ -74,24 +86,18 @@ pub fn lex_tokens(source: &str) -> Vec<SpanToken> {
         if matches!(lt.token, Token::DocComment(_)) {
             continue;
         }
-        let start_byte = loc_to_byte(&line_starts, len, lt.start);
+        let start_byte = loc_to_byte(line_starts, len, lt.start);
         if start_byte >= len {
             // Skip synthetic trailing newline emitted by dreammaker::Lexer at EOF.
             continue;
         }
-        let end_byte = loc_to_byte(&line_starts, len, lt.end).max(start_byte);
+        let end_byte = loc_to_byte(line_starts, len, lt.end).max(start_byte);
         let start_line = (lt.start.line as usize).max(1);
-        let end_line = if matches!(lt.token, Token!['\n']) {
-            start_line
-        } else {
-            (lt.end.line as usize).max(start_line)
-        };
         out.push(SpanToken {
             token: lt.token,
             start_byte,
             end_byte,
             start_line,
-            end_line,
         });
     }
     out
@@ -99,19 +105,8 @@ pub fn lex_tokens(source: &str) -> Vec<SpanToken> {
 
 const DM_KEYWORDS: &[&str] = &[
     "if", "else", "for", "while", "do", "switch", "return", "throw", "try", "catch", "spawn",
-    "del", "new", "in", "to", "as", "var", "proc", "verb", "list", "alist", "pick", "prob",
-    "locate", "istype", "isnum", "istext", "isnull", "ispath", "islist", "isloc", "ismob",
-    "isobj", "isturf", "isarea", "isatom", "ismovable", "length", "len", "copytext", "findtext",
-    "replacetext", "splittext", "jointext", "lowertext", "uppertext", "num2text", "text2num",
-    "min", "max", "clamp", "round", "floor", "ceil", "abs", "sqrt", "sin", "cos", "tan",
-    "arcsin", "arccos", "arctan", "log", "rand", "rand_seed", "sleep", "animate", "flick",
-    "icon", "matrix", "sound", "filter", "file", "generator", "vector", "rgb", "hsv", "hsl",
-    "turn", "step", "walk", "get_step", "get_dir", "get_dist", "range", "view", "oview",
-    "hearers", "ohearers", "orange", "urange", "block", "contents", "call", "text", "html_encode",
-    "html_decode", "url_encode", "url_decode", "json_encode", "json_decode", "sha1", "md5",
-    "time2text", "arglist", "typesof", "hascall", "initial", "issaved", "fcopy", "fdel",
-    "fexists", "flist", "file2text", "text2file", "shell", "shutdown", "world", "usr", "src",
-    "args", "global", "null",
+    "del", "new", "in", "to", "as", "var", "proc", "verb", "world", "usr", "src", "args",
+    "global", "null",
 ];
 
 pub fn is_dm_keyword(ident: &str) -> bool {
@@ -141,121 +136,6 @@ fn is_member_or_path_prefixed(bytes: &[u8], i: usize) -> bool {
 #[inline]
 fn is_ws_token(tok: &Token) -> bool {
     matches!(tok, Token![' '] | Token!['\t'] | Token!['\n'])
-}
-
-/// Determine 1-based inclusive end line of a DM proc starting at `start_line_1based`
-/// inside an already-lexed source file.
-pub fn find_proc_end_line_in_lex(lex: &LexedSource, start_line_1based: usize) -> usize {
-    if start_line_1based == 0 {
-        return 0;
-    }
-    let start_idx = lex.tokens.partition_point(|t| t.start_line < start_line_1based);
-    let tokens = &lex.tokens[start_idx..];
-    if tokens.is_empty() {
-        return start_line_1based;
-    }
-
-    let mut header_indent = 0usize;
-    let mut saw_header_code = false;
-    let mut paren_depth = 0i32;
-    let mut last_code_line = start_line_1based;
-    let mut at_line_head = true;
-    let mut line_indent = 0usize;
-
-    let mut idx = 0usize;
-    while idx < tokens.len() {
-        let st = &tokens[idx];
-        match &st.token {
-            Token!['\t'] if at_line_head => {
-                line_indent += 4;
-                idx += 1;
-                continue;
-            }
-            Token![' '] if at_line_head => {
-                line_indent += 1;
-                idx += 1;
-                continue;
-            }
-            Token!['\n'] => {
-                if !saw_header_code && st.start_line == start_line_1based {
-                    header_indent = line_indent;
-                    saw_header_code = true;
-                }
-                at_line_head = true;
-                line_indent = 0;
-                idx += 1;
-                continue;
-            }
-            _ => {}
-        }
-
-        if st.start_line == start_line_1based && !saw_header_code {
-            header_indent = line_indent;
-            saw_header_code = true;
-        }
-
-        if at_line_head && st.start_line > start_line_1based && paren_depth == 0 {
-            if matches!(st.token, Token![#]) && line_indent <= header_indent {
-                // Look ahead past consecutive preprocessor directive lines to see
-                // whether the proc body resumes deeper than `header_indent`.
-                let mut look = idx;
-                let mut body_continues = false;
-                while look < tokens.len() {
-                    // Advance to end of current directive line.
-                    while look < tokens.len() && !matches!(tokens[look].token, Token!['\n']) {
-                        look += 1;
-                    }
-                    // Skip newline(s) and leading whitespace of the next non-empty line.
-                    let mut next_indent = 0usize;
-                    while look < tokens.len() {
-                        match tokens[look].token {
-                            Token!['\n'] => {
-                                next_indent = 0;
-                                look += 1;
-                            }
-                            Token!['\t'] => {
-                                next_indent += 4;
-                                look += 1;
-                            }
-                            Token![' '] => {
-                                next_indent += 1;
-                                look += 1;
-                            }
-                            _ => break,
-                        }
-                    }
-                    if look >= tokens.len() {
-                        break;
-                    }
-                    if matches!(tokens[look].token, Token![#]) {
-                        continue;
-                    }
-                    body_continues = next_indent > header_indent;
-                    break;
-                }
-                if !body_continues {
-                    break;
-                }
-            } else if line_indent <= header_indent {
-                break;
-            }
-        }
-
-        at_line_head = false;
-        match st.token {
-            Token!['('] | Token!['['] | Token::Punct(Punctuation::SafeLBracket) => {
-                paren_depth += 1;
-            }
-            Token![')'] | Token![']'] => {
-                paren_depth = (paren_depth - 1).max(0);
-            }
-            _ => {}
-        }
-        last_code_line = last_code_line.max(st.end_line);
-        idx += 1;
-    }
-
-    last_code_line
 }
 
 /// Append an inter-token gap to `out`, stripping `//` line comments and nested `/* ... */`
@@ -539,161 +419,65 @@ pub fn slice_proc_code<S: AsRef<str>>(
     fold_macro_calls(&no_comments, fold_macros)
 }
 
-fn is_type_root(seg: &str) -> bool {
-    matches!(
-        seg,
-        "datum" | "obj" | "mob" | "turf" | "area" | "atom" | "client" | "world" | "image" | "sound"
-    )
+/// Return the 1-based line of the last non-whitespace token at or after `start_line_1based`.
+/// Used only as a fallback when `dreammaker::objtree::ProcValue::body_range.end` crosses out of
+/// the proc's file (e.g. a proc ending at EOF of an `#include`d `.dm` file).
+pub fn last_code_line_in_lex(lex: &LexedSource, start_line_1based: usize) -> Option<usize> {
+    lex.tokens
+        .iter()
+        .rev()
+        .find(|t| t.start_line >= start_line_1based && !is_ws_token(&t.token))
+        .map(|t| t.start_line)
 }
 
-/// Single-pass scan over a lexed proc slice detecting `..()` parent calls and extracting
-/// type-path, macro, and proc-call references.
-pub fn analyze_proc_in_lex(
+/// Extract macro references inside the argument list of a functional macro invocation at `loc`.
+/// Needed because `dreammaker::Preprocessor::annotate_macro` returns early while `in_expansion()`
+/// is true, which skips macros passed as arguments to outer macro calls (e.g.
+/// `SEND_SIGNAL(owner, COMSIG_FOO)` or `RegisterSignal(owner, COMSIG_FOO, PROC_REF(bar))`).
+pub fn extract_macro_arg_refs_in_lex(
     lex: &LexedSource,
-    start_line_1based: usize,
-    end_line_1based: usize,
-    known_macros: &HashMap<String, bool>,
-    known_procs: &HashSet<String>,
-) -> (bool, Vec<ExtractedRef>) {
-    if start_line_1based == 0 || end_line_1based < start_line_1based {
-        return (false, Vec::new());
-    }
-    let start_idx = lex.tokens.partition_point(|t| t.start_line < start_line_1based);
-    let end_idx = lex.tokens.partition_point(|t| t.start_line <= end_line_1based);
-    let tokens = &lex.tokens[start_idx..end_idx];
-    if tokens.is_empty() {
-        return (false, Vec::new());
-    }
-
-    let bytes = lex.source.as_bytes();
-    let mut has_parent_call = false;
-    let mut out = Vec::new();
-    let mut seen: HashSet<(String, &'static str, usize)> = HashSet::new();
-
-    // Skip the proc definition header before its opening '(' on `start_line_1based`
-    // so the header path and proc name are not mistaken for refs, while scanning default args.
-    let mut idx = 0usize;
-    let mut found_header_lparen = false;
-    while idx < tokens.len() && tokens[idx].start_line == start_line_1based {
-        if matches!(tokens[idx].token, Token!['(']) {
-            found_header_lparen = true;
-            break;
-        }
-        idx += 1;
-    }
-    if !found_header_lparen {
-        // No '(' on the header line; start scanning on subsequent lines.
-    }
-
-    while idx < tokens.len() {
-        let st = &tokens[idx];
-        match &st.token {
-            Token![..] => {
-                if let Some(next) = tokens.get(idx + 1)
-                    && matches!(next.token, Token!['('])
-                    && next.start_byte == st.end_byte
-                {
-                    has_parent_call = true;
-                    idx += 2;
-                    continue;
-                }
-            }
-            Token![/] => {
-                let prev_ok = st.start_byte == 0
-                    || !(bytes[st.start_byte - 1].is_ascii_alphanumeric()
-                        || bytes[st.start_byte - 1] == b'_'
-                        || bytes[st.start_byte - 1] == b')'
-                        || bytes[st.start_byte - 1] == b']');
-                if prev_ok {
-                    let path_start = st.start_byte;
-                    let mut path_end = st.end_byte;
-                    let mut j = idx + 1;
-                    while let Some(nt) = tokens.get(j) {
-                        if nt.start_byte != path_end {
-                            break;
-                        }
-                        if matches!(
-                            nt.token,
-                            Token![/] | Token::Ident(..) | Token![in]
-                        ) {
-                            path_end = nt.end_byte;
-                            j += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    let raw_path = lex.source[path_start..path_end].trim_end_matches('/');
-                    if let Some(first_seg) =
-                        raw_path.strip_prefix('/').and_then(|r| r.split('/').next())
-                        && is_type_root(first_seg)
-                        && raw_path.matches('/').count() >= 1
-                    {
-                        let sym = raw_path.to_owned();
-                        if seen.insert((sym.clone(), "type", st.start_line)) {
-                            out.push(ExtractedRef {
-                                symbol: sym,
-                                kind: "type",
-                                line: st.start_line,
-                            });
-                        }
-                        idx = j;
-                        continue;
-                    }
-                }
-            }
-            Token::Ident(ident, _) => {
-                let ident_str = ident.as_str();
-                let followed_by_paren = bytes.get(st.end_byte) == Some(&b'(');
-                let prefixed = is_member_or_path_prefixed(bytes, st.start_byte);
-                let matched_macro = !prefixed
-                    && known_macros
-                        .get(ident_str)
-                        .is_some_and(|&is_fn| is_fn == followed_by_paren);
-                if matched_macro {
-                    let sym = ident_str.to_owned();
-                    if seen.insert((sym.clone(), "macro", st.start_line)) {
-                        out.push(ExtractedRef {
-                            symbol: sym,
-                            kind: "macro",
-                            line: st.start_line,
-                        });
-                    }
-                } else if followed_by_paren
-                    && !is_dm_keyword(ident_str)
-                    && known_procs.contains(ident_str)
-                {
-                    let sym = ident_str.to_owned();
-                    if seen.insert((sym.clone(), "proc", st.start_line)) {
-                        out.push(ExtractedRef {
-                            symbol: sym,
-                            kind: "proc",
-                            line: st.start_line,
-                        });
-                    }
-                }
-            }
-            _ => {}
-        }
-        idx += 1;
-    }
-
-    (has_parent_call, out)
-}
-
-/// Extract type-path and macro references from a variable initializer expression.
-pub fn extract_expr_refs(
-    expr: &str,
-    line_no: usize,
+    loc: dm::Location,
     known_macros: &HashMap<String, bool>,
 ) -> Vec<ExtractedRef> {
-    let empty_procs = HashSet::new();
-    let synthetic = format!("({expr})");
-    let lex = LexedSource::new(synthetic);
-    let (_, mut refs) = analyze_proc_in_lex(&lex, 1, 1, known_macros, &empty_procs);
-    for r in &mut refs {
-        r.line = line_no;
+    let target_byte = loc_to_byte(&lex.line_starts, lex.source.len(), loc);
+    let idx = lex.tokens.partition_point(|t| t.start_byte < target_byte);
+    let Some(ident_tok) = lex.tokens.get(idx) else {
+        return Vec::new();
+    };
+    if ident_tok.start_byte != target_byte || !matches!(ident_tok.token, Token::Ident(..)) {
+        return Vec::new();
     }
-    refs
+    let Some(open_tok) = lex.tokens.get(idx + 1) else {
+        return Vec::new();
+    };
+    if !matches!(open_tok.token, Token!['(']) || open_tok.start_byte != ident_tok.end_byte {
+        return Vec::new();
+    }
+    let Some(close_idx) = find_matching_paren_tok(&lex.tokens, idx + 1) else {
+        return Vec::new();
+    };
+
+    let bytes = lex.source.as_bytes();
+    let mut out = Vec::new();
+    for st in &lex.tokens[idx + 2..close_idx] {
+        if let Token::Ident(ident, _) = &st.token {
+            let ident_str = ident.as_str();
+            let followed_by_paren = bytes.get(st.end_byte) == Some(&b'(');
+            let prefixed = is_member_or_path_prefixed(bytes, st.start_byte);
+            if !prefixed
+                && known_macros
+                    .get(ident_str)
+                    .is_some_and(|&is_fn| is_fn == followed_by_paren)
+            {
+                out.push(ExtractedRef {
+                    symbol: ident_str.to_owned(),
+                    kind: "macro",
+                    line: st.start_line,
+                });
+            }
+        }
+    }
+    out
 }
 
 /// Extract candidate macro identifiers from a code slice, skipping comments and string literals
@@ -815,43 +599,6 @@ mod tests {
     use indoc::indoc;
 
     #[test]
-    fn find_proc_end_handles_nested_blocks_and_trailing_comments() {
-        let lex = LexedSource::new(indoc! {r#"
-            /datum/reagent/proc/on_mob_life(mob/living/carbon/M)
-                if(M.stat == DEAD)
-                    return
-                M.adjustBruteLoss(-1)
-
-            // Next proc doc comment
-            /datum/reagent/proc/other()
-                return
-        "#}
-        .to_owned());
-        assert_eq!(find_proc_end_line_in_lex(&lex, 1), 4);
-    }
-
-    #[test]
-    fn find_proc_end_handles_multiline_params_strings_and_ifdef() {
-        let lex = LexedSource::new(
-            indoc! {r#"
-                /mob/proc/foo(
-                        a,
-                        b)
-                    var/msg = {"hello
-                at column zero
-                    "}
-                #ifdef DEBUG
-                    world.log << msg
-                #endif
-                    return 1
-                /mob/proc/bar()
-            "#}
-            .to_owned(),
-        );
-        assert_eq!(find_proc_end_line_in_lex(&lex, 1), 10);
-    }
-
-    #[test]
     fn strip_comments_preserves_strings_and_interpolations() {
         let code = indoc! {r#"
             /datum/demo/proc/test()
@@ -892,7 +639,7 @@ mod tests {
     }
 
     #[test]
-    fn raw_strings_do_not_leak_comments_parent_calls_or_macros() {
+    fn raw_strings_do_not_leak_comments_or_macros() {
         let code = indoc! {r#"
             /datum/demo/proc/test()
                 var/a = @{"// not a comment
@@ -905,17 +652,6 @@ mod tests {
         let stripped = strip_comments(code);
         assert!(stripped.contains("// not a comment"));
         assert!(stripped.contains("// also not a comment"));
-
-        let lex = LexedSource::new(code.to_owned());
-        let line_count = code.lines().count();
-        let macros: HashMap<String, bool> = [("FAKE_RAW_MACRO".to_owned(), false), ("REAL_MACRO".to_owned(), false)]
-            .into_iter()
-            .collect();
-        let procs: HashSet<String> = HashSet::new();
-        let (has_parent, refs) = analyze_proc_in_lex(&lex, 1, line_count, &macros, &procs);
-        assert!(!has_parent, "raw string ..() must not count as parent call");
-        assert!(refs.iter().any(|r| r.symbol == "REAL_MACRO"));
-        assert!(!refs.iter().any(|r| r.symbol == "FAKE_RAW_MACRO"));
 
         assert_eq!(
             extract_candidate_macro_idents(code),
@@ -967,109 +703,6 @@ mod tests {
     fn split_top_level_args_ignores_commas_in_multiline_strings() {
         let args = split_top_level_args("\"k\", {\"a \" b } , c\"}");
         assert_eq!(args, vec!["\"k\"", "{\"a \" b } , c\"}"]);
-    }
-
-    #[test]
-    fn analyze_proc_slice_detects_parent_calls_only_in_code() {
-        let empty_macros = HashMap::new();
-        let empty_procs = HashSet::new();
-        let with_parent = LexedSource::new(
-            indoc! {r#"
-                /mob/Login()
-                    . = ..()
-                    return
-            "#}
-            .to_owned(),
-        );
-        assert!(analyze_proc_in_lex(&with_parent, 1, 3, &empty_macros, &empty_procs).0);
-
-        let only_comments_and_strings = LexedSource::new(
-            indoc! {r#"
-                /mob/Login()
-                    // ..()
-                    var/s = "..()"
-            "#}
-            .to_owned(),
-        );
-        assert!(
-            !analyze_proc_in_lex(
-                &only_comments_and_strings,
-                1,
-                3,
-                &empty_macros,
-                &empty_procs
-            )
-            .0
-        );
-    }
-
-    #[test]
-    fn analyze_proc_slice_extracts_macro_proc_and_type_refs() {
-        let lex = LexedSource::new(
-            indoc! {r#"
-                /mob/living/carbon/human/proc/acid_act(acidpwr, acid_volume)
-                    var/acidity = acidpwr * min(acid_volume * ACID_SCALE, 0.1)
-                    apply_damage(acidity)
-                    var/t = /datum/component/acid
-            "#}
-            .to_owned(),
-        );
-        let macros: HashMap<String, bool> = [("ACID_SCALE".to_owned(), false)].into_iter().collect();
-        let procs: HashSet<String> = ["apply_damage".to_owned(), "acid_act".to_owned()]
-            .into_iter()
-            .collect();
-        let (_, refs) = analyze_proc_in_lex(&lex, 1, 4, &macros, &procs);
-        assert!(refs.contains(&ExtractedRef {
-            symbol: "ACID_SCALE".to_owned(),
-            kind: "macro",
-            line: 2,
-        }));
-        assert!(refs.contains(&ExtractedRef {
-            symbol: "apply_damage".to_owned(),
-            kind: "proc",
-            line: 3,
-        }));
-        assert!(refs.contains(&ExtractedRef {
-            symbol: "/datum/component/acid".to_owned(),
-            kind: "type",
-            line: 4,
-        }));
-        assert!(!refs.iter().any(|r| r.symbol == "acid_act"));
-    }
-
-    #[test]
-    fn analyze_proc_slice_extracts_root_types_and_header_default_arg_calls() {
-        let lex = LexedSource::new(
-            indoc! {r#"
-                /obj/item/proc/dump(atom/target = drop_location())
-                    if(istype(target, /turf))
-                        return 1
-            "#}
-            .to_owned(),
-        );
-        let macros = HashMap::new();
-        let procs: HashSet<String> = ["dump", "drop_location"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        let (_, refs) = analyze_proc_in_lex(&lex, 1, 3, &macros, &procs);
-        assert!(
-            refs.contains(&ExtractedRef {
-                symbol: "drop_location".to_owned(),
-                kind: "proc",
-                line: 1,
-            }),
-            "expected header default arg call drop_location, got: {refs:?}"
-        );
-        assert!(
-            refs.contains(&ExtractedRef {
-                symbol: "/turf".to_owned(),
-                kind: "type",
-                line: 2,
-            }),
-            "expected root type /turf, got: {refs:?}"
-        );
-        assert!(!refs.iter().any(|r| r.symbol == "dump"));
     }
 
     #[test]

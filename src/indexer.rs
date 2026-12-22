@@ -12,8 +12,8 @@ use crate::db::{
     normalize_rel_path,
 };
 use crate::slicer::{
-    LexedSource, analyze_proc_in_lex, extract_expr_refs, extract_var_raw_expr_in_lex,
-    find_proc_end_line_in_lex,
+    LexedSource, extract_macro_arg_refs_in_lex, extract_var_raw_expr_in_lex,
+    last_code_line_in_lex,
 };
 
 #[derive(Debug, Clone)]
@@ -127,6 +127,140 @@ fn format_macro_body(define: &dm::preprocessor::Define) -> String {
     compact.join(" ")
 }
 
+fn proc_line_end(
+    pval: &dm::objtree::ProcValue,
+    start_line: u32,
+    file_lex_cache: &mut HashMap<String, LexedSource>,
+    root: &Path,
+    rel: &str,
+) -> (dm::Location, u32) {
+    match &pval.body_range {
+        Some(range) if range.end.file == pval.location.file && range.end >= pval.location => {
+            (range.end, range.end.line.max(start_line))
+        }
+        _ => {
+            let eof_loc = dm::Location {
+                file: pval.location.file,
+                line: u32::MAX,
+                column: u16::MAX,
+            };
+            let end_line = read_file_lex_cached(file_lex_cache, root, rel)
+                .and_then(|lex| last_code_line_in_lex(lex, start_line as usize))
+                .map(|l| l as u32)
+                .unwrap_or(start_line);
+            (eof_loc, end_line.max(start_line))
+        }
+    }
+}
+
+fn record_type_path_ann(
+    rel_path: &dm::ast::RelativePath,
+) -> Option<String> {
+    if matches!(
+        rel_path.as_slice().first(),
+        Some((dm::ast::PathOp::Slash, _))
+    ) {
+        Some(rel_path.to_string())
+    } else {
+        None
+    }
+}
+
+fn next_column(loc: dm::Location) -> dm::Location {
+    dm::Location {
+        file: loc.file,
+        line: loc.line,
+        column: loc.column.saturating_add(1),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_refs_from_annotations(
+    annotations: &dm::annotation::AnnotationTree,
+    range: std::ops::Range<dm::Location>,
+    file_id: dm::FileId,
+    known_macros: &HashMap<String, bool>,
+    known_procs: Option<&HashSet<String>>,
+    file_lex_cache: &mut HashMap<String, LexedSource>,
+    root: &Path,
+    rel_path: Option<&str>,
+) -> (bool, Vec<(String, &'static str, i64)>) {
+    use dm::annotation::Annotation;
+
+    let mut has_parent_call = false;
+    let mut out = Vec::new();
+    let mut seen: HashSet<(String, &'static str, i64)> = HashSet::new();
+    let mut push_ref = |symbol: String, kind: &'static str, line: i64| {
+        if seen.insert((symbol.clone(), kind, line)) {
+            out.push((symbol, kind, line));
+        }
+    };
+
+    let query_end = if range.end > range.start {
+        range.end
+    } else {
+        next_column(range.start)
+    };
+
+    for (ann_range, ann) in annotations.get_range(range.start..query_end) {
+        if ann_range.start.file != file_id || ann_range.start.is_builtins() {
+            continue;
+        }
+        let line = ann_range.start.line as i64;
+        match ann {
+            Annotation::ParentCall if known_procs.is_some() => {
+                has_parent_call = true;
+            }
+            Annotation::TypePath(rel_path_ast) => {
+                if let Some(sym) = record_type_path_ann(rel_path_ast) {
+                    push_ref(sym, "type", line);
+                }
+            }
+            Annotation::MacroUse {
+                name,
+                definition_location,
+                ..
+            } if !definition_location.is_builtins() => {
+                push_ref(name.clone(), "macro", line);
+                if known_macros.get(name.as_str()).copied() == Some(true)
+                    && let Some(rel) = rel_path
+                    && let Some(lex) = read_file_lex_cached(file_lex_cache, root, rel)
+                {
+                    for r in extract_macro_arg_refs_in_lex(lex, ann_range.start, known_macros) {
+                        push_ref(r.symbol, r.kind, r.line as i64);
+                    }
+                }
+            }
+            Annotation::UnscopedCall(ident) | Annotation::ScopedCall(_, ident) => {
+                if let Some(kp) = known_procs
+                    && kp.contains(ident.as_str())
+                {
+                    push_ref(ident.to_string(), "proc", line);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    (has_parent_call, out)
+}
+
+fn find_var_initializer_range(
+    annotations: &dm::annotation::AnnotationTree,
+    assign_loc: dm::Location,
+) -> Option<std::ops::Range<dm::Location>> {
+    use dm::annotation::Annotation;
+    annotations
+        .get_location(assign_loc)
+        .filter_map(|(r, ann)| match ann {
+            Annotation::Variable(_) if r.start.file == assign_loc.file && r.end >= assign_loc => {
+                Some(assign_loc..next_column(r.end))
+            }
+            _ => None,
+        })
+        .min_by_key(|r| (r.end.line.saturating_sub(r.start.line), r.end.column.saturating_sub(r.start.column)))
+}
+
 #[cfg(test)]
 pub fn build_index(
     root: &Path,
@@ -149,10 +283,16 @@ pub fn build_index_with_context(
 
     let mut pp = dm::Preprocessor::new(&context, dme_path.clone())
         .map_err(|e| anyhow!("preprocessor error on {}: {}", dme_path.display(), e))?;
+    pp.enable_annotations();
+    let mut annotations = dm::annotation::AnnotationTree::default();
     let tree = {
-        let parser = dm::Parser::new(&context, &mut pp);
+        let mut parser = dm::Parser::new(&context, &mut pp);
+        parser.annotate_to(&mut annotations);
         parser.parse_object_tree()
     };
+    if let Some(pp_ann) = pp.take_annotations() {
+        annotations.merge(pp_ann);
+    }
     let define_history = pp.finalize();
 
     #[cfg(test)]
@@ -404,7 +544,8 @@ pub fn build_index_with_context(
                     ])?;
                     var_count += 1;
 
-                    // Record type-path and macro refs inside var values (including list(...) and expressions).
+                    // Record type-path and macro refs inside var values using dreammaker's
+                    // constant evaluator and annotation tree.
                     if let (Some(fid), Some(ln)) = (vfid, vline) {
                         let mut seen_var_refs: HashSet<(String, &'static str)> = HashSet::new();
                         if let Some(constant) = &tvar.value.constant {
@@ -424,18 +565,33 @@ pub fn build_index_with_context(
                                 }
                             }
                         }
-                        if let Some(expr) = &raw_expr {
-                            for r in extract_expr_refs(expr, ln as usize, &known_macros) {
-                                if matches!(r.kind, "type" | "macro")
-                                    && seen_var_refs.insert((r.symbol.clone(), r.kind))
+                        if tvar.value.expression.is_some()
+                            && !tvar.value.location.is_builtins()
+                            && tvar.value.location.file != dm::FileId::UNKNOWN
+                            && let Some(var_range) =
+                                find_var_initializer_range(&annotations, tvar.value.location)
+                        {
+                            let (_, var_refs) = extract_refs_from_annotations(
+                                &annotations,
+                                var_range,
+                                tvar.value.location.file,
+                                &known_macros,
+                                None,
+                                &mut file_lex_cache,
+                                root,
+                                vrel.as_deref(),
+                            );
+                            for (sym, kind, rline) in var_refs {
+                                if matches!(kind, "type" | "macro")
+                                    && seen_var_refs.insert((sym.clone(), kind))
                                 {
                                     stmt_ref.execute(params![
-                                        r.symbol,
-                                        r.kind,
+                                        sym,
+                                        kind,
                                         type_path,
                                         format!("var/{}", vname),
                                         fid,
-                                        ln
+                                        rline
                                     ])?;
                                     ref_count += 1;
                                 }
@@ -471,34 +627,36 @@ pub fn build_index_with_context(
                             .collect::<Vec<_>>()
                             .join(", ");
 
-                        let (line_end_i64, has_parent_call) =
-                            if let Some(lex) =
-                                read_file_lex_cached(&mut file_lex_cache, root, &rel)
-                            {
-                                let start_u = line_start_i64 as usize;
-                                let end_u = find_proc_end_line_in_lex(lex, start_u);
-                                let (has_parent, refs) = analyze_proc_in_lex(
-                                    lex,
-                                    start_u,
-                                    end_u,
-                                    &known_macros,
-                                    &known_procs,
-                                );
-                                for r in refs {
-                                    stmt_ref.execute(params![
-                                        r.symbol,
-                                        r.kind,
-                                        type_path,
-                                        pname.as_str(),
-                                        fid,
-                                        r.line as i64
-                                    ])?;
-                                    ref_count += 1;
-                                }
-                                (end_u as i64, if has_parent { 1 } else { 0 })
-                            } else {
-                                (line_start_i64, 0)
-                            };
+                        let (body_end_loc, line_end_u32) = proc_line_end(
+                            pval,
+                            line_start_i64 as u32,
+                            &mut file_lex_cache,
+                            root,
+                            &rel,
+                        );
+                        let line_end_i64 = line_end_u32 as i64;
+                        let (has_parent, refs) = extract_refs_from_annotations(
+                            &annotations,
+                            pval.location..body_end_loc,
+                            pval.location.file,
+                            &known_macros,
+                            Some(&known_procs),
+                            &mut file_lex_cache,
+                            root,
+                            Some(&rel),
+                        );
+                        for (symbol, kind, rline) in refs {
+                            stmt_ref.execute(params![
+                                symbol,
+                                kind,
+                                type_path,
+                                pname.as_str(),
+                                fid,
+                                rline
+                            ])?;
+                            ref_count += 1;
+                        }
+                        let has_parent_call = if has_parent { 1 } else { 0 };
 
                         stmt_proc.execute(params![
                             type_path,
@@ -626,5 +784,125 @@ mod tests {
         let lex = LexedSource::new(src);
         let expr = extract_var_raw_expr_in_lex(&lex, 1).expect("expected raw expr");
         assert_eq!(expr, "0.5 * REM");
+    }
+
+    fn index_fixture(src: &str) -> (tempfile::TempDir, Connection) {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        fs::write(dir.path().join("a.dm"), src).unwrap();
+        fs::write(dir.path().join("a.dme"), "#include \"a.dm\"\n").unwrap();
+        let db_path = dir.path().join("idx.sqlite");
+        build_index(dir.path(), None, &db_path).expect("build_index succeeds");
+        let conn = crate::db::open_readonly(&db_path).unwrap();
+        (dir, conn)
+    }
+
+    #[test]
+    fn dreammaker_body_range_handles_blocks_comments_multiline_params_ifdef_and_eof() {
+        let src = indoc! {r#"
+            /datum/reagent/proc/on_mob_life(mob/M)
+                if(M)
+                    return 1
+                return 2
+
+            // Next proc doc comment
+            /datum/reagent/proc/other(
+                    a,
+                    b)
+                var/msg = {"hello
+            at column zero
+                "}
+            #ifdef DEBUG
+                world.log << msg
+            #endif
+                return msg
+        "#};
+        let (_dir, conn) = index_fixture(src);
+        let get_range = |name: &str| -> (i64, i64) {
+            conn.query_row(
+                "SELECT line_start, line_end FROM procs WHERE name = ?1",
+                [name],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(get_range("on_mob_life"), (1, 4));
+        assert_eq!(get_range("other"), (7, 16));
+    }
+
+    #[test]
+    fn dreammaker_annotations_handle_raw_strings_parent_calls_root_types_and_defaults() {
+        let src = indoc! {r#"
+            #define ACID_SCALE 2
+            #define FAKE_RAW_MACRO 99
+            #define TEMP_MACRO 7
+            /proc/apply_damage(x)
+                return x
+            /proc/drop_location()
+                return null
+            /mob/living/carbon/human/proc/acid_act(acidpwr, acid_volume)
+                var/acidity = acidpwr * min(acid_volume * ACID_SCALE, 0.1)
+                apply_damage(acidity)
+                var/t = /datum/component/acid
+                var/e = /exception
+                return e ? t : TEMP_MACRO
+            #undef TEMP_MACRO
+            /mob/proc/no_parent()
+                // ..()
+                var/s = "..()"
+                var/r = @{"// not a comment
+            ..()
+            FAKE_RAW_MACRO
+            "}
+                var/r2 = @(END)FAKE_RAW_MACRO END
+                return TEMP_MACRO ? s : (r && r2)
+            /obj/item/proc/dump(atom/target = drop_location())
+                if(istype(target, /turf))
+                    return 1
+            /mob/Login()
+                . = ..()
+                return
+        "#};
+        let (_dir, conn) = index_fixture(src);
+
+        let has_parent = |name: &str| -> bool {
+            conn.query_row(
+                "SELECT has_parent_call FROM procs WHERE name = ?1",
+                [name],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+                != 0
+        };
+        assert!(has_parent("Login"));
+        assert!(!has_parent("no_parent"));
+
+        let refs_of = |proc_name: &str| -> Vec<(String, String, i64)> {
+            conn.prepare(
+                "SELECT symbol, kind, line FROM refs WHERE from_proc = ?1 ORDER BY line, kind, symbol",
+            )
+            .unwrap()
+            .query_map([proc_name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+        };
+
+        let acid_refs = refs_of("acid_act");
+        assert!(acid_refs.contains(&("ACID_SCALE".to_owned(), "macro".to_owned(), 9)));
+        assert!(acid_refs.contains(&("apply_damage".to_owned(), "proc".to_owned(), 10)));
+        assert!(acid_refs.contains(&("/datum/component/acid".to_owned(), "type".to_owned(), 11)));
+        assert!(acid_refs.contains(&("/exception".to_owned(), "type".to_owned(), 12)));
+        assert!(acid_refs.contains(&("TEMP_MACRO".to_owned(), "macro".to_owned(), 13)));
+        assert!(!acid_refs.iter().any(|(s, _, _)| s == "acid_act"));
+
+        let no_parent_refs = refs_of("no_parent");
+        assert!(!no_parent_refs.iter().any(|(s, _, _)| s == "FAKE_RAW_MACRO"));
+        // TEMP_MACRO was #undef'd before no_parent, so dreammaker does not emit MacroUse.
+        assert!(!no_parent_refs.iter().any(|(s, _, _)| s == "TEMP_MACRO"));
+
+        let dump_refs = refs_of("dump");
+        assert!(dump_refs.contains(&("drop_location".to_owned(), "proc".to_owned(), 24)));
+        assert!(dump_refs.contains(&("/turf".to_owned(), "type".to_owned(), 25)));
+        assert!(!dump_refs.iter().any(|(s, _, _)| s == "dump"));
     }
 }
