@@ -1,0 +1,11 @@
+{
+  "name": "dm-index",
+  "displayName": "DM Index",
+  "version": "0.1.0",
+  "description": "Token-efficient DreamMaker (.dme/.dm) codebase indexing, inheritance inspection, override tracking, and proc slicing via dm-index.",
+  "suggestedPrompts": [
+    "Inspect a DM type's inheritance chain, merged vars, and overrides with dm-index",
+    "Slice a proc body together with its ..() parent implementations and referenced macros",
+    "Find all references to a COMSIG signal, macro, type path, or member var"
+  ]
+}

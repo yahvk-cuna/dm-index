@@ -10,8 +10,11 @@ use std::process::ExitCode;
 use anyhow::{Result, anyhow};
 use clap::Parser;
 
-use crate::cli::{Cli, Command};
-use crate::db::{default_db_path, git_head_commit, git_is_dirty, is_index_stale, open_readonly};
+use crate::cli::{CacheCommand, Cli, Command};
+use crate::db::{
+    cmd_cache_clear, cmd_cache_ls, cmd_cache_prune, default_db_path, git_head_commit, git_is_dirty,
+    is_index_stale, open_readonly,
+};
 use crate::indexer::{build_index_with_context, prepare_context};
 use crate::query::{
     IndexStatusJson, QueryOpts, cmd_children, cmd_file, cmd_find, cmd_macro, cmd_proc, cmd_refs,
@@ -20,6 +23,20 @@ use crate::query::{
 
 fn run() -> Result<()> {
     let cli = Cli::parse();
+
+    if let Command::Cache { action } = &cli.command {
+        let output = match action {
+            CacheCommand::Ls => cmd_cache_ls(cli.json)?,
+            CacheCommand::Prune {
+                dry_run,
+                older_than,
+            } => cmd_cache_prune(*dry_run, *older_than, cli.json)?,
+            CacheCommand::Clear { dry_run } => cmd_cache_clear(*dry_run, cli.json)?,
+        };
+        print!("{output}");
+        return Ok(());
+    }
+
     let root = cli.root.as_path();
     let db_path = cli.db.clone().unwrap_or_else(|| default_db_path(root));
 
@@ -112,7 +129,7 @@ fn run() -> Result<()> {
     };
 
     let output = match &cli.command {
-        Command::Index { .. } => unreachable!(),
+        Command::Index { .. } | Command::Cache { .. } => unreachable!(),
         Command::Status => cmd_status(&conn, &opts, &db_path)?,
         Command::Find {
             query,

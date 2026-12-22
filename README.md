@@ -13,9 +13,14 @@ Token-efficient DreamMaker (`.dme` / `.dm`) codebase indexer and symbol slicer b
 
 ## Usage
 
+By default, `--root` defaults to `.` (`DM_INDEX_ROOT`) and `--db` defaults to `<cache_dir>/dm-index/<repo>-<hash>.sqlite` (`DM_INDEX_DB`; uses the OS cache directory via `dirs::cache_dir()`: `$XDG_CACHE_HOME` / `$HOME/.cache` on Linux, `$HOME/Library/Caches` on macOS, `%LOCALAPPDATA%` on Windows), so multiple workspaces referencing the same canonical repository share one cache without polluting the working tree.
+
 ```bash
 # Build/refresh SQLite index (auto-runs on query commands when stale)
-dm-index --root /path/to/repo --db /path/to/index.sqlite index
+dm-index --root /path/to/repo index
+# Or configure via environment variables
+export DM_INDEX_ROOT=/path/to/repo
+export DM_INDEX_DB=/path/to/index.sqlite
 
 # Inspect a type (inheritance chain, merged vars, override files, procs)
 dm-index --root /path/to/repo type lidocaine
@@ -42,6 +47,24 @@ dm-index --root /path/to/repo children /datum/reagent/medicine --depth 2
 # Read-only SQL escape hatch (auto-refreshes index, enforces --max-tokens & --json)
 dm-index --root /path/to/repo sql --schema
 dm-index --root /path/to/repo sql "SELECT type_path, const_value FROM type_vars WHERE name = 'ph' LIMIT 20"
+
+# Inspect or clean the default cache directory
+dm-index cache ls
+dm-index cache prune --dry-run
+dm-index cache prune --older-than 30
+dm-index cache clear
+```
+
+## Antigravity Plugin
+
+This repository bundles an Antigravity plugin under [`plugins/dm-index/`](plugins/dm-index/). Mount it locally by adding its parent directory to `~/.gemini/config/plugins.json`:
+
+```json
+{
+  "entries": [
+    { "path": "/path/to/dm-index/plugins" }
+  ]
+}
 ```
 
 ## License

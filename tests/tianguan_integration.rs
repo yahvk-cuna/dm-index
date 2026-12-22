@@ -692,3 +692,206 @@ fn tianguan_ambiguous_symbols_and_conditional_macro_redefinition() {
     assert_eq!(defs[1]["body"], "600");
     assert_eq!(defs[1]["file"], tianguan_defs);
 }
+
+#[test]
+fn default_xdg_cache_shared_across_paths_and_env_vars() {
+    let repo = TempRepo::new("xdg_env");
+    let cache = tempfile::Builder::new()
+        .prefix("dm_index_xdg_")
+        .tempdir()
+        .expect("create xdg cache dir");
+    let code = "code/reagent.dm";
+    repo.write_file(
+        code,
+        indoc! {r#"
+            /datum/reagent/env_test
+                var/ph = 7.4
+        "#},
+    );
+    repo.write_dme("env_test.dme", &[code]);
+
+    // 1. Default --db writes under $XDG_CACHE_HOME/dm-index/ without touching repo root.
+    let mut cmd_abs = Command::new(env!("CARGO_BIN_EXE_dm-index"));
+    cmd_abs
+        .env("XDG_CACHE_HOME", cache.path())
+        .env_remove("DM_INDEX_ROOT")
+        .env_remove("DM_INDEX_DB")
+        .args(["--root"])
+        .arg(repo.path())
+        .args(["--json", "index"]);
+    let idx_abs = run_json(&mut cmd_abs);
+    let db_from_abs = PathBuf::from(idx_abs["db"].as_str().expect("db path"));
+    assert!(
+        db_from_abs.starts_with(cache.path().join("dm-index")),
+        "expected db under XDG_CACHE_HOME/dm-index, got {}",
+        db_from_abs.display()
+    );
+    assert!(db_from_abs.exists());
+    assert!(
+        !repo.path().join(".dm-index.sqlite").exists(),
+        "repo root should stay clean"
+    );
+
+    // 2. Running from inside repo with `--root .` hits the exact same shared cache file.
+    let mut cmd_rel = Command::new(env!("CARGO_BIN_EXE_dm-index"));
+    cmd_rel
+        .current_dir(repo.path())
+        .env("XDG_CACHE_HOME", cache.path())
+        .env_remove("DM_INDEX_ROOT")
+        .env_remove("DM_INDEX_DB")
+        .args(["--json", "status"]);
+    let status_rel = run_json(&mut cmd_rel);
+    assert_eq!(
+        PathBuf::from(status_rel["db"].as_str().expect("status db")),
+        db_from_abs
+    );
+    assert_eq!(status_rel["stale"], false);
+
+    // 3. DM_INDEX_ROOT and DM_INDEX_DB work without passing CLI flags.
+    let custom_db = cache.path().join("custom-env.sqlite");
+    let mut cmd_env = Command::new(env!("CARGO_BIN_EXE_dm-index"));
+    cmd_env
+        .env("XDG_CACHE_HOME", cache.path())
+        .env("DM_INDEX_ROOT", repo.path())
+        .env("DM_INDEX_DB", &custom_db)
+        .args(["--json", "type", "env_test"]);
+    let env_type = run_json(&mut cmd_env);
+    assert_eq!(env_type["items"][0]["path"], "/datum/reagent/env_test");
+    assert!(custom_db.exists(), "DM_INDEX_DB should be created and used");
+
+    // 4. Explicit --db flag overrides DM_INDEX_DB.
+    let cli_db = cache.path().join("cli-override.sqlite");
+    let mut cmd_override = Command::new(env!("CARGO_BIN_EXE_dm-index"));
+    cmd_override
+        .env("DM_INDEX_ROOT", repo.path())
+        .env("DM_INDEX_DB", &custom_db)
+        .arg("--db")
+        .arg(&cli_db)
+        .args(["--json", "index"]);
+    let override_res = run_json(&mut cmd_override);
+    assert_eq!(
+        PathBuf::from(override_res["db"].as_str().expect("override db")),
+        cli_db
+    );
+    assert!(cli_db.exists());
+}
+
+#[test]
+fn cache_ls_prune_and_clear_lifecycle() {
+    let cache = tempfile::Builder::new()
+        .prefix("dm_index_cache_cmd_")
+        .tempdir()
+        .expect("create xdg cache dir");
+    let cache_root = cache.path().join("dm-index");
+
+    // Create two repos: live_repo stays, orphan_repo will be deleted.
+    let live_repo = TempRepo::new("cache_live");
+    live_repo.write_file("a.dm", "/datum/live_item\n");
+    live_repo.write_dme("live.dme", &["a.dm"]);
+
+    let orphan_repo = TempRepo::new("cache_orphan");
+    orphan_repo.write_file("b.dm", "/datum/orphan_item\n");
+    orphan_repo.write_dme("orphan.dme", &["b.dm"]);
+
+    let run_with_cache = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_dm-index"));
+        cmd.env("XDG_CACHE_HOME", cache.path())
+            .env_remove("DM_INDEX_ROOT")
+            .env_remove("DM_INDEX_DB")
+            .args(args);
+        cmd
+    };
+
+    let live_idx = run_json(&mut run_with_cache(&[
+        "--root",
+        live_repo.path().to_str().unwrap(),
+        "--json",
+        "index",
+    ]));
+    let live_db = PathBuf::from(live_idx["db"].as_str().unwrap());
+
+    let orphan_idx = run_json(&mut run_with_cache(&[
+        "--root",
+        orphan_repo.path().to_str().unwrap(),
+        "--json",
+        "index",
+    ]));
+    let orphan_db = PathBuf::from(orphan_idx["db"].as_str().unwrap());
+    drop(orphan_repo);
+
+    // Plant a corrupt sqlite, a stale-schema sqlite, a fresh temp file, and an unrelated file.
+    let corrupt_db = cache_root.join("corrupt-0000000000000000.sqlite");
+    fs::write(&corrupt_db, b"not a valid sqlite file").unwrap();
+
+    let stale_db = cache_root.join("stale-0000000000000000.sqlite");
+    fs::copy(&live_db, &stale_db).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&stale_db).unwrap();
+        conn.execute(
+            "UPDATE meta SET value = '0' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+    }
+
+    let fresh_tmp = cache_root.join(".dm-index-active.sqlite.tmp");
+    fs::write(&fresh_tmp, b"in-progress").unwrap();
+
+    let unrelated = cache_root.join("notes.txt");
+    fs::write(&unrelated, b"keep me").unwrap();
+
+    // 1. `cache ls --json` classifies all managed entries and ignores unrelated files.
+    let ls = run_json(&mut run_with_cache(&["--json", "cache", "ls"]));
+    assert_eq!(ls["total_files"], 5, "{ls}");
+    let entries = ls["entries"].as_array().unwrap();
+    let status_of = |p: &Path| {
+        entries
+            .iter()
+            .find(|e| e["path"] == p.to_str().unwrap())
+            .and_then(|e| e["status"].as_str())
+            .unwrap_or("missing")
+    };
+    assert_eq!(status_of(&live_db), "ok");
+    assert_eq!(status_of(&orphan_db), "orphan");
+    assert_eq!(status_of(&corrupt_db), "corrupt");
+    assert_eq!(status_of(&stale_db), "stale-schema");
+    assert_eq!(status_of(&fresh_tmp), "temp");
+
+    // 2. `cache prune --dry-run` reports orphan/corrupt/stale-schema without deleting.
+    let dry = run_json(&mut run_with_cache(&[
+        "--json",
+        "cache",
+        "prune",
+        "--dry-run",
+    ]));
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["removed_files"], 3, "{dry}");
+    assert!(orphan_db.exists() && corrupt_db.exists() && stale_db.exists());
+
+    // 3. `cache prune` deletes orphan/corrupt/stale-schema, keeps live_db, fresh_tmp, and unrelated.
+    let pruned = run_json(&mut run_with_cache(&["--json", "cache", "prune"]));
+    assert_eq!(pruned["dry_run"], false);
+    assert_eq!(pruned["removed_files"], 3, "{pruned}");
+    assert!(!orphan_db.exists() && !corrupt_db.exists() && !stale_db.exists());
+    assert!(live_db.exists());
+    assert!(fresh_tmp.exists(), "fresh temp file must not be pruned");
+    assert!(unrelated.exists(), "unrelated file must never be touched");
+
+    // 4. `cache prune --older-than 0` removes live_db.
+    let aged = run_json(&mut run_with_cache(&[
+        "--json",
+        "cache",
+        "prune",
+        "--older-than",
+        "0",
+    ]));
+    assert_eq!(aged["removed_files"], 1, "{aged}");
+    assert!(!live_db.exists());
+    assert!(fresh_tmp.exists());
+
+    // 5. `cache clear` removes remaining managed files (including fresh_tmp) but keeps unrelated.
+    let cleared = run_json(&mut run_with_cache(&["--json", "cache", "clear"]));
+    assert_eq!(cleared["removed_files"], 1, "{cleared}");
+    assert!(!fresh_tmp.exists());
+    assert!(unrelated.exists());
+}

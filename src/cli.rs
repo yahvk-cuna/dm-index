@@ -10,15 +10,15 @@ use clap::{Parser, Subcommand, ValueEnum};
 )]
 pub struct Cli {
     /// DM codebase root directory
-    #[arg(long, global = true, default_value = ".")]
+    #[arg(long, global = true, env = "DM_INDEX_ROOT", default_value = ".")]
     pub root: PathBuf,
 
     /// Explicit .dme environment file (defaults to SpacemanDMM.toml or *.dme under --root)
     #[arg(long, global = true)]
     pub dme: Option<PathBuf>,
 
-    /// SQLite index path (defaults to <root>/.dm-index.sqlite)
-    #[arg(long, global = true)]
+    /// SQLite index path (defaults to <cache_dir>/dm-index/<repo>-<hash>.sqlite)
+    #[arg(long, global = true, env = "DM_INDEX_DB")]
     pub db: Option<PathBuf>,
 
     /// Emit structured JSON instead of compact text
@@ -161,6 +161,35 @@ pub enum Command {
         /// Print the SQLite table and index DDL schema
         #[arg(long)]
         schema: bool,
+    },
+
+    /// Inspect or clean the default SQLite index cache directory
+    Cache {
+        #[command(subcommand)]
+        action: CacheCommand,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum CacheCommand {
+    /// List cached SQLite indexes in the default cache directory
+    Ls,
+
+    /// Remove orphan, corrupt, stale-schema, and stale temporary cache files
+    Prune {
+        /// Show what would be removed without deleting any files
+        #[arg(long)]
+        dry_run: bool,
+        /// Also remove cached indexes whose mtime is older than N days
+        #[arg(long, value_name = "DAYS")]
+        older_than: Option<u64>,
+    },
+
+    /// Remove all cached SQLite indexes and temporary files from the default cache directory
+    Clear {
+        /// Show what would be removed without deleting any files
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 

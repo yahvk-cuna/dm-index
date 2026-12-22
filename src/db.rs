@@ -1,14 +1,59 @@
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result};
+use humansize::{BINARY, format_size};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use serde::Serialize;
 
 pub const SCHEMA_VERSION: &str = "1";
 
+const STALE_TMP_AGE_SECS: u64 = 3600;
+const SECS_PER_DAY: u64 = 86_400;
+
+pub fn default_cache_dir() -> PathBuf {
+    dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("dm-index")
+}
+
 pub fn default_db_path(root: &Path) -> PathBuf {
-    root.join(".dm-index.sqlite")
+    let cache_dir = default_cache_dir();
+    let canonical = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let name = canonical
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(sanitize_repo_name)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "repo".to_owned());
+    let hash = fnv1a_64(canonical.to_string_lossy().as_bytes());
+    cache_dir.join(format!("{name}-{hash:016x}.sqlite"))
+}
+
+fn sanitize_repo_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    cleaned.trim_matches('_').to_owned()
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
 }
 
 pub fn normalize_rel_path(path: &str) -> String {
@@ -201,6 +246,301 @@ pub fn create_indexes(conn: &Connection) -> Result<()> {
         "#,
     )?;
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CacheEntryStatus {
+    Ok,
+    Orphan,
+    StaleSchema,
+    Corrupt,
+    Temp,
+}
+
+impl CacheEntryStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Orphan => "orphan",
+            Self::StaleSchema => "stale-schema",
+            Self::Corrupt => "corrupt",
+            Self::Temp => "temp",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CacheEntry {
+    pub path: String,
+    pub file: String,
+    pub status: CacheEntryStatus,
+    pub bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub built_at: Option<String>,
+    pub mtime_secs: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct CacheLsJson {
+    cache_dir: String,
+    total_files: usize,
+    total_bytes: u64,
+    entries: Vec<CacheEntry>,
+}
+
+#[derive(Debug, Serialize)]
+struct CacheRemovedItem {
+    path: String,
+    file: String,
+    reason: &'static str,
+    bytes: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct CacheCleanJson {
+    cache_dir: String,
+    dry_run: bool,
+    removed_files: usize,
+    reclaimed_bytes: u64,
+    removed: Vec<CacheRemovedItem>,
+}
+
+fn is_managed_tmp(name: &str) -> bool {
+    name.starts_with(".dm-index-") && name.ends_with(".sqlite.tmp")
+}
+
+fn is_managed_sqlite(name: &str) -> bool {
+    name.ends_with(".sqlite") && !name.starts_with('.')
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn scan_cache_entries(cache_dir: &Path) -> Result<Vec<CacheEntry>> {
+    if !cache_dir.exists() {
+        return Ok(Vec::new());
+    }
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(cache_dir)
+        .with_context(|| format!("failed to read cache dir {}", cache_dir.display()))?
+    {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = match entry.metadata() {
+            Ok(m) if m.is_file() => m,
+            _ => continue,
+        };
+        let Some(file) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
+            continue;
+        };
+        let is_tmp = is_managed_tmp(&file);
+        if !is_tmp && !is_managed_sqlite(&file) {
+            continue;
+        }
+        let bytes = meta.len();
+        let mtime_secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        let (status, root_dir, built_at) = if is_tmp {
+            (CacheEntryStatus::Temp, None, None)
+        } else {
+            inspect_sqlite_entry(&path)
+        };
+
+        entries.push(CacheEntry {
+            path: path.display().to_string(),
+            file,
+            status,
+            bytes,
+            root_dir,
+            built_at,
+            mtime_secs,
+        });
+    }
+    entries.sort_by(|a, b| a.file.cmp(&b.file));
+    Ok(entries)
+}
+
+fn inspect_sqlite_entry(path: &Path) -> (CacheEntryStatus, Option<String>, Option<String>) {
+    let Ok(conn) = open_readonly(path) else {
+        return (CacheEntryStatus::Corrupt, None, None);
+    };
+    if conn
+        .query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |_| Ok(()))
+        .optional()
+        .is_err()
+    {
+        return (CacheEntryStatus::Corrupt, None, None);
+    }
+    let Ok(Some(ver)) = get_meta(&conn, "schema_version") else {
+        return (CacheEntryStatus::StaleSchema, None, None);
+    };
+    let root_dir = get_meta(&conn, "root_dir").ok().flatten();
+    let built_at = get_meta(&conn, "built_at").ok().flatten();
+    if ver != SCHEMA_VERSION {
+        return (CacheEntryStatus::StaleSchema, root_dir, built_at);
+    }
+    let is_live = root_dir
+        .as_deref()
+        .is_some_and(|r| !r.is_empty() && Path::new(r).exists());
+    if !is_live {
+        return (CacheEntryStatus::Orphan, root_dir, built_at);
+    }
+    (CacheEntryStatus::Ok, root_dir, built_at)
+}
+
+pub fn cmd_cache_ls(json: bool) -> Result<String> {
+    let cache_dir = default_cache_dir();
+    let entries = scan_cache_entries(&cache_dir)?;
+    let total_bytes: u64 = entries.iter().map(|e| e.bytes).sum();
+
+    if json {
+        let payload = CacheLsJson {
+            cache_dir: cache_dir.display().to_string(),
+            total_files: entries.len(),
+            total_bytes,
+            entries,
+        };
+        return Ok(format!("{}\n", serde_json::to_string(&payload)?));
+    }
+
+    let mut out = String::new();
+    writeln!(out, "cache_dir: {}", cache_dir.display())?;
+    if entries.is_empty() {
+        writeln!(out, "(empty)")?;
+    } else {
+        for e in &entries {
+            match &e.root_dir {
+                Some(root) => writeln!(
+                    out,
+                    "[{}] {:>9}  {}  -> {}",
+                    e.status.as_str(),
+                    format_size(e.bytes, BINARY),
+                    e.file,
+                    root
+                )?,
+                None => writeln!(
+                    out,
+                    "[{}] {:>9}  {}",
+                    e.status.as_str(),
+                    format_size(e.bytes, BINARY),
+                    e.file
+                )?,
+            }
+        }
+    }
+    writeln!(
+        out,
+        "total: {} files, {}",
+        entries.len(),
+        format_size(total_bytes, BINARY)
+    )?;
+    Ok(out)
+}
+
+pub fn cmd_cache_prune(dry_run: bool, older_than_days: Option<u64>, json: bool) -> Result<String> {
+    let cache_dir = default_cache_dir();
+    let entries = scan_cache_entries(&cache_dir)?;
+    let now = now_unix_secs();
+    let mut removed = Vec::new();
+
+    for e in entries {
+        let age_secs = now.saturating_sub(e.mtime_secs);
+        let reason = match e.status {
+            CacheEntryStatus::Orphan => Some("orphan"),
+            CacheEntryStatus::StaleSchema => Some("stale-schema"),
+            CacheEntryStatus::Corrupt => Some("corrupt"),
+            CacheEntryStatus::Temp if age_secs >= STALE_TMP_AGE_SECS => Some("stale-temp"),
+            CacheEntryStatus::Temp => None,
+            CacheEntryStatus::Ok => match older_than_days {
+                Some(days) if age_secs >= days.saturating_mul(SECS_PER_DAY) => Some("older-than"),
+                _ => None,
+            },
+        };
+        if let Some(reason) = reason {
+            if !dry_run {
+                fs::remove_file(&e.path).with_context(|| format!("failed to remove {}", e.path))?;
+            }
+            removed.push(CacheRemovedItem {
+                path: e.path,
+                file: e.file,
+                reason,
+                bytes: e.bytes,
+            });
+        }
+    }
+
+    format_clean_output(&cache_dir, dry_run, removed, json)
+}
+
+pub fn cmd_cache_clear(dry_run: bool, json: bool) -> Result<String> {
+    let cache_dir = default_cache_dir();
+    let entries = scan_cache_entries(&cache_dir)?;
+    let mut removed = Vec::new();
+
+    for e in entries {
+        if !dry_run {
+            fs::remove_file(&e.path).with_context(|| format!("failed to remove {}", e.path))?;
+        }
+        removed.push(CacheRemovedItem {
+            path: e.path,
+            file: e.file,
+            reason: "clear",
+            bytes: e.bytes,
+        });
+    }
+
+    format_clean_output(&cache_dir, dry_run, removed, json)
+}
+
+fn format_clean_output(
+    cache_dir: &Path,
+    dry_run: bool,
+    removed: Vec<CacheRemovedItem>,
+    json: bool,
+) -> Result<String> {
+    let reclaimed_bytes: u64 = removed.iter().map(|r| r.bytes).sum();
+    if json {
+        let payload = CacheCleanJson {
+            cache_dir: cache_dir.display().to_string(),
+            dry_run,
+            removed_files: removed.len(),
+            reclaimed_bytes,
+            removed,
+        };
+        return Ok(format!("{}\n", serde_json::to_string(&payload)?));
+    }
+
+    let verb = if dry_run { "would remove" } else { "removed" };
+    let mut out = String::new();
+    for item in &removed {
+        writeln!(
+            out,
+            "{verb} [{}] {:>9}  {}",
+            item.reason,
+            format_size(item.bytes, BINARY),
+            item.file
+        )?;
+    }
+    writeln!(
+        out,
+        "{verb}: {} files, {} (in {})",
+        removed.len(),
+        format_size(reclaimed_bytes, BINARY),
+        cache_dir.display()
+    )?;
+    Ok(out)
 }
 
 #[cfg(test)]
