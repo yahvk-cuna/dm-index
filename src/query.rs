@@ -662,9 +662,8 @@ pub fn cmd_file(conn: &Connection, opts: &QueryOpts, raw_path: &str) -> Result<S
         macros: Vec<FileMacroItem>,
     }
 
-    let mut stmt_types = conn.prepare(
-        "SELECT path, line FROM types WHERE file_id = ?1 ORDER BY line, path",
-    )?;
+    let mut stmt_types =
+        conn.prepare("SELECT path, line FROM types WHERE file_id = ?1 ORDER BY line, path")?;
     let types: Vec<(String, Option<i64>)> = stmt_types
         .query_map([file_id], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
@@ -689,9 +688,8 @@ pub fn cmd_file(conn: &Connection, opts: &QueryOpts, raw_path: &str) -> Result<S
         })?
         .collect::<rusqlite::Result<_>>()?;
 
-    let mut stmt_macros = conn.prepare(
-        "SELECT name, params, body, line FROM macros WHERE file_id = ?1 ORDER BY line",
-    )?;
+    let mut stmt_macros = conn
+        .prepare("SELECT name, params, body, line FROM macros WHERE file_id = ?1 ORDER BY line")?;
     let macros: Vec<FileMacroItem> = stmt_macros
         .query_map([file_id], |r| {
             Ok(FileMacroItem {
@@ -1050,7 +1048,10 @@ pub fn cmd_type(
         return pack_json_items_with_meta(reports, disambig, missing, opts.max_tokens);
     }
 
-    let total_items: usize = reports.iter().map(|r| 1 + r.vars.len() + r.procs.len()).sum();
+    let total_items: usize = reports
+        .iter()
+        .map(|r| 1 + r.vars.len() + r.procs.len())
+        .sum();
     let mut budget = TokenBudget::new(opts.max_tokens);
     budget.set_total(total_items);
     for entry in &disambig {
@@ -1226,9 +1227,11 @@ fn find_immediate_parent_proc(conn: &Connection, pr: &ProcRow) -> Result<Option<
             return Ok(found);
         }
         cur = conn
-            .query_row("SELECT parent_path FROM types WHERE path = ?1", [&anc], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT parent_path FROM types WHERE path = ?1",
+                [&anc],
+                |r| r.get(0),
+            )
             .optional()?
             .flatten();
     }
@@ -1872,7 +1875,10 @@ pub fn cmd_children(
 
     let mut budget = TokenBudget::new(opts.max_tokens);
     budget.set_total(out.len());
-    budget.push_header(&format!("children of {root_path} ({} subtypes)\n", out.len()));
+    budget.push_header(&format!(
+        "children of {root_path} ({} subtypes)\n",
+        out.len()
+    ));
     for c in out {
         let indent = "  ".repeat(c.depth);
         let loc = match (c.file, c.line) {
@@ -2155,10 +2161,7 @@ mod tests {
         let (dir, _db, conn) = build_fixture(
             "type_vars_overrides",
             &[
-                (
-                    "code/vtest.dm",
-                    "/datum/vtest\n\tvar/uninit_field\n",
-                ),
+                ("code/vtest.dm", "/datum/vtest\n\tvar/uninit_field\n"),
                 ("code/type.dm", "/datum/ov_only\n"),
                 ("code/decl.dm", "/datum/ov_only/var/x = 1\n"),
                 ("modular/ov.dm", "/datum/ov_only\n\tx = 2\n"),
@@ -2177,11 +2180,30 @@ mod tests {
             fold_macros: &[],
         };
 
-        let vtest = cmd_type(&conn, &opts, &["/datum/vtest".to_owned()], false, false, true).unwrap();
-        assert!(vtest.contains("uninit_field"), "expected uninit_field in:\n{vtest}");
+        let vtest = cmd_type(
+            &conn,
+            &opts,
+            &["/datum/vtest".to_owned()],
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(
+            vtest.contains("uninit_field"),
+            "expected uninit_field in:\n{vtest}"
+        );
 
         let ov_j: serde_json::Value = serde_json::from_str(
-            &cmd_type(&conn, &jopts, &["/datum/ov_only".to_owned()], false, false, true).unwrap(),
+            &cmd_type(
+                &conn,
+                &jopts,
+                &["/datum/ov_only".to_owned()],
+                false,
+                false,
+                true,
+            )
+            .unwrap(),
         )
         .unwrap();
         let ov_files: Vec<&str> = ov_j["items"][0]["override_files"]
@@ -2268,7 +2290,10 @@ mod tests {
             false,
         )
         .unwrap();
-        assert!(tight_out.contains("[truncated:"), "expected truncation:\n{tight_out}");
+        assert!(
+            tight_out.contains("[truncated:"),
+            "expected truncation:\n{tight_out}"
+        );
         assert!(
             tight_out.contains("override #1"),
             "tight budget must keep override #1:\n{tight_out}"
@@ -2378,8 +2403,14 @@ mod tests {
             false,
         )
         .unwrap();
-        assert!(out.contains("[truncated:"), "expected truncation marker:\n{out}");
-        assert!(out.contains("USED_MAC = 42"), "expected USED_MAC definition:\n{out}");
+        assert!(
+            out.contains("[truncated:"),
+            "expected truncation marker:\n{out}"
+        );
+        assert!(
+            out.contains("USED_MAC = 42"),
+            "expected USED_MAC definition:\n{out}"
+        );
         assert_eq!(
             stats.macros_loaded, 1,
             "expected only USED_MAC loaded, got {}",
@@ -2560,9 +2591,18 @@ mod tests {
             .iter()
             .map(|v| v["path"].as_str().unwrap())
             .collect();
-        assert!(found_paths.contains(&"/datum/a_b"), "expected /datum/a_b: {found_paths:?}");
-        assert!(!found_paths.contains(&"/datum/axb"), "unexpected /datum/axb: {found_paths:?}");
-        assert!(!found_paths.contains(&"/datum/a/b"), "unexpected /datum/a/b: {found_paths:?}");
+        assert!(
+            found_paths.contains(&"/datum/a_b"),
+            "expected /datum/a_b: {found_paths:?}"
+        );
+        assert!(
+            !found_paths.contains(&"/datum/axb"),
+            "unexpected /datum/axb: {found_paths:?}"
+        );
+        assert!(
+            !found_paths.contains(&"/datum/a/b"),
+            "unexpected /datum/a/b: {found_paths:?}"
+        );
 
         let file_out = cmd_file(&conn, &opts, "test.dm").unwrap();
         let file_json: serde_json::Value = serde_json::from_str(&file_out).unwrap();
@@ -2696,7 +2736,10 @@ mod tests {
             serde_json::from_str(&cmd_status(&conn, &jopts, &db_path).unwrap()).unwrap();
         assert_eq!(dirty_j["dirty"], true);
         let dirty_t = cmd_status(&conn, &topts, &db_path).unwrap();
-        assert!(dirty_t.contains("dirty=true"), "expected dirty=true in:\n{dirty_t}");
+        assert!(
+            dirty_t.contains("dirty=true"),
+            "expected dirty=true in:\n{dirty_t}"
+        );
     }
 
     #[test]
@@ -2709,8 +2752,10 @@ mod tests {
         for i in 0..10 {
             vars.push_str(&format!("\tvar/v_{i} = {i}\n"));
         }
-        let (dir, _db, conn) =
-            build_fixture("truncation_totals", &[("code/a.dm", &format!("{macs}{vars}"))]);
+        let (dir, _db, conn) = build_fixture(
+            "truncation_totals",
+            &[("code/a.dm", &format!("{macs}{vars}"))],
+        );
         let tight = QueryOpts {
             root: dir.path(),
             json: false,
@@ -2718,10 +2763,23 @@ mod tests {
             fold_macros: &[],
         };
         let fout = cmd_file(&conn, &tight, "code/a.dm").unwrap();
-        assert!(fout.contains("/11 shown"), "bad file truncation total:\n{fout}");
-        let tout =
-            cmd_type(&conn, &tight, &["/datum/many_vars".to_owned()], false, false, true).unwrap();
-        assert!(tout.contains("/11 shown"), "bad type truncation total:\n{tout}");
+        assert!(
+            fout.contains("/11 shown"),
+            "bad file truncation total:\n{fout}"
+        );
+        let tout = cmd_type(
+            &conn,
+            &tight,
+            &["/datum/many_vars".to_owned()],
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(
+            tout.contains("/11 shown"),
+            "bad type truncation total:\n{tout}"
+        );
     }
 
     #[test]
@@ -2750,7 +2808,15 @@ mod tests {
             cmd_status(&conn, &jopts, &db_path).unwrap(),
             cmd_find(&conn, &jopts, "unique", None, None, 10).unwrap(),
             cmd_file(&conn, &jopts, "code/a.dm").unwrap(),
-            cmd_type(&conn, &jopts, &["/datum/unique_ok".to_owned()], false, true, true).unwrap(),
+            cmd_type(
+                &conn,
+                &jopts,
+                &["/datum/unique_ok".to_owned()],
+                false,
+                true,
+                true,
+            )
+            .unwrap(),
             cmd_proc(
                 &conn,
                 &jopts,
@@ -2781,7 +2847,11 @@ mod tests {
                 "/no/such",
                 cmd_type(&conn, &jopts, &["/no/such".to_owned()], false, true, true).unwrap(),
             ),
-            ("file", "no_such.dm", cmd_file(&conn, &jopts, "no_such.dm").unwrap()),
+            (
+                "file",
+                "no_such.dm",
+                cmd_file(&conn, &jopts, "no_such.dm").unwrap(),
+            ),
             (
                 "children",
                 "/no/such",
@@ -2842,7 +2912,12 @@ mod tests {
         let ca: serde_json::Value = serde_json::from_str(&ch_amb).unwrap();
         assert!(!ca["ambiguous"].as_array().unwrap_or(&vec![]).is_empty());
 
-        let mac = cmd_macro(&conn, &jopts, &["REM".to_owned(), "MISSING_MACRO".to_owned()]).unwrap();
+        let mac = cmd_macro(
+            &conn,
+            &jopts,
+            &["REM".to_owned(), "MISSING_MACRO".to_owned()],
+        )
+        .unwrap();
         let mc: serde_json::Value = serde_json::from_str(&mac).unwrap();
         assert_eq!(mc["missing"], serde_json::json!(["MISSING_MACRO"]));
 
@@ -2853,7 +2928,10 @@ mod tests {
             fold_macros: &[],
         };
         let fout = cmd_file(&conn, &tight, "code/a.dm").unwrap();
-        assert!(!fout.contains("\n  "), "expected compact JSON, got:\n{fout}");
+        assert!(
+            !fout.contains("\n  "),
+            "expected compact JSON, got:\n{fout}"
+        );
         let fj: serde_json::Value = serde_json::from_str(&fout).expect("valid JSON");
         assert_eq!(fj["truncated"], true);
         assert!(fj["shown"].as_u64().unwrap() < 30);
@@ -2867,7 +2945,10 @@ mod tests {
         let packed = pack_json_items(items, 80).unwrap();
         let pj: serde_json::Value = serde_json::from_str(&packed).unwrap();
         assert_eq!(pj["truncated"], true);
-        assert!(!packed.contains("\n  "), "expected compact JSON, got:\n{packed}");
+        assert!(
+            !packed.contains("\n  "),
+            "expected compact JSON, got:\n{packed}"
+        );
         assert!(
             estimate_tokens(&packed) <= 80,
             "pack_json_items exceeded budget: {} tok",
@@ -2885,4 +2966,3 @@ mod tests {
         }
     }
 }
-

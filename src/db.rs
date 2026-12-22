@@ -232,7 +232,10 @@ mod tests {
         let dir = temp_dir();
         let missing = dir.path().join("does_not_exist.sqlite");
         assert!(open_readonly(&missing).is_err());
-        assert!(!missing.exists(), "open_readonly must not create missing file");
+        assert!(
+            !missing.exists(),
+            "open_readonly must not create missing file"
+        );
 
         fs::write(dir.path().join("a.dm"), "/datum/foo\n").unwrap();
         fs::write(dir.path().join("a.dme"), "#include \"a.dm\"\n").unwrap();

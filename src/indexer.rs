@@ -12,8 +12,7 @@ use crate::db::{
     normalize_rel_path,
 };
 use crate::slicer::{
-    LexedSource, extract_macro_arg_refs_in_lex, extract_var_raw_expr_in_lex,
-    last_code_line_in_lex,
+    LexedSource, extract_macro_arg_refs_in_lex, extract_var_raw_expr_in_lex, last_code_line_in_lex,
 };
 
 #[derive(Debug, Clone)]
@@ -153,9 +152,7 @@ fn proc_line_end(
     }
 }
 
-fn record_type_path_ann(
-    rel_path: &dm::ast::RelativePath,
-) -> Option<String> {
+fn record_type_path_ann(rel_path: &dm::ast::RelativePath) -> Option<String> {
     if matches!(
         rel_path.as_slice().first(),
         Some((dm::ast::PathOp::Slash, _))
@@ -258,15 +255,16 @@ fn find_var_initializer_range(
             }
             _ => None,
         })
-        .min_by_key(|r| (r.end.line.saturating_sub(r.start.line), r.end.column.saturating_sub(r.start.column)))
+        .min_by_key(|r| {
+            (
+                r.end.line.saturating_sub(r.start.line),
+                r.end.column.saturating_sub(r.start.column),
+            )
+        })
 }
 
 #[cfg(test)]
-pub fn build_index(
-    root: &Path,
-    explicit_dme: Option<&Path>,
-    db_path: &Path,
-) -> Result<IndexStats> {
+pub fn build_index(root: &Path, explicit_dme: Option<&Path>, db_path: &Path) -> Result<IndexStats> {
     let (context, dme_path) = prepare_context(root, explicit_dme)?;
     build_index_with_context(context, dme_path, root, db_path)
 }
@@ -304,7 +302,10 @@ pub fn build_index_with_context(
             .map(|e| e.to_string())
             .collect();
         if !errors.is_empty() {
-            return Err(anyhow!("DM fixture has parse errors:\n{}", errors.join("\n")));
+            return Err(anyhow!(
+                "DM fixture has parse errors:\n{}",
+                errors.join("\n")
+            ));
         }
     }
 
@@ -415,7 +416,9 @@ pub fn build_index_with_context(
                     continue;
                 }
                 let (fid, line_opt, rel_opt) = resolve_loc(define.location);
-                let file_order = fid.and_then(|id| file_order_map.get(&id).copied()).unwrap_or(0);
+                let file_order = fid
+                    .and_then(|id| file_order_map.get(&id).copied())
+                    .unwrap_or(0);
                 let line_num = line_opt.unwrap_or(0);
                 let load_order = file_order * 1_000_000 + line_num;
                 let params_str = if define.params.is_empty() && !define.variadic {
@@ -512,7 +515,9 @@ pub fn build_index_with_context(
                         .declaration
                         .as_ref()
                         .and_then(|d| resolve_loc(d.location).0);
-                    let file_order = vfid.and_then(|id| file_order_map.get(&id).copied()).unwrap_or(0);
+                    let file_order = vfid
+                        .and_then(|id| file_order_map.get(&id).copied())
+                        .unwrap_or(0);
                     let line_num = vline.unwrap_or(0);
                     let load_order = file_order * 1_000_000 + line_num;
                     let is_decl = if tvar.declaration.is_some() { 1 } else { 0 };
@@ -602,10 +607,7 @@ pub fn build_index_with_context(
 
                 // Procs
                 for (pname, tproc) in &ty.procs {
-                    let is_verb = tproc
-                        .declaration
-                        .as_ref()
-                        .is_some_and(|d| d.kind.is_verb());
+                    let is_verb = tproc.declaration.as_ref().is_some_and(|d| d.kind.is_verb());
                     let mut inserted_proc_fts = false;
 
                     for (override_idx, pval) in tproc.value.iter().enumerate() {
@@ -617,8 +619,7 @@ pub fn build_index_with_context(
                         else {
                             continue;
                         };
-                        let file_order =
-                            file_order_map.get(&fid).copied().unwrap_or(0);
+                        let file_order = file_order_map.get(&fid).copied().unwrap_or(0);
                         let load_order = file_order * 1_000_000 + line_start_i64;
                         let params_str = pval
                             .parameters
@@ -693,7 +694,10 @@ pub fn build_index_with_context(
         }
 
         create_indexes(&tx)?;
-        tx.execute("INSERT INTO symbols_fts(symbols_fts) VALUES('optimize')", [])?;
+        tx.execute(
+            "INSERT INTO symbols_fts(symbols_fts) VALUES('optimize')",
+            [],
+        )?;
 
         let head_commit = git_head_commit(root);
         let dme_mtime = file_mtime_secs(&dme_path).unwrap_or_default();
@@ -703,8 +707,7 @@ pub fn build_index_with_context(
             .unwrap_or_default();
 
         {
-            let mut stmt_meta =
-                tx.prepare("INSERT INTO meta (key, value) VALUES (?1, ?2)")?;
+            let mut stmt_meta = tx.prepare("INSERT INTO meta (key, value) VALUES (?1, ?2)")?;
             stmt_meta.execute(params!["schema_version", SCHEMA_VERSION])?;
             stmt_meta.execute(params![
                 "root_dir",
@@ -715,10 +718,7 @@ pub fn build_index_with_context(
                     .as_ref()
             ])?;
             stmt_meta.execute(params!["dme_path", dme_rel])?;
-            stmt_meta.execute(params![
-                "head_commit",
-                head_commit.as_deref().unwrap_or("")
-            ])?;
+            stmt_meta.execute(params!["head_commit", head_commit.as_deref().unwrap_or("")])?;
             stmt_meta.execute(params!["dme_mtime", dme_mtime])?;
             stmt_meta.execute(params!["built_at", built_at])?;
             stmt_meta.execute(params!["file_count", file_count.to_string()])?;
@@ -735,9 +735,13 @@ pub fn build_index_with_context(
     conn.execute_batch("PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL;")?;
     drop(conn);
 
-    tmp_db
-        .persist(db_path)
-        .map_err(|e| anyhow!("failed to persist temp db to {}: {}", db_path.display(), e.error))?;
+    tmp_db.persist(db_path).map_err(|e| {
+        anyhow!(
+            "failed to persist temp db to {}: {}",
+            db_path.display(),
+            e.error
+        )
+    })?;
     let db_bytes = fs::metadata(db_path).map(|m| m.len()).unwrap_or(0);
 
     Ok(IndexStats {

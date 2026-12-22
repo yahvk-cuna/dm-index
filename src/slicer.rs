@@ -1,9 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
-use dreammaker as dm;
 use dm::Token;
 use dm::lexer::{Punctuation, Token};
+use dreammaker as dm;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtractedRef {
@@ -105,8 +105,8 @@ fn lex_tokens_with_starts(source: &str, line_starts: &[usize]) -> Vec<SpanToken>
 
 const DM_KEYWORDS: &[&str] = &[
     "if", "else", "for", "while", "do", "switch", "return", "throw", "try", "catch", "spawn",
-    "del", "new", "in", "to", "as", "var", "proc", "verb", "world", "usr", "src", "args",
-    "global", "null",
+    "del", "new", "in", "to", "as", "var", "proc", "verb", "world", "usr", "src", "args", "global",
+    "null",
 ];
 
 pub fn is_dm_keyword(ident: &str) -> bool {
@@ -677,7 +677,8 @@ mod tests {
             "#}
         );
 
-        let multiline = "var/h = {\"<a title=\"x>\nLANG(\"k0\", null)\n\"}\nsay(LANG(\"k1\", null))\n";
+        let multiline =
+            "var/h = {\"<a title=\"x>\nLANG(\"k0\", null)\n\"}\nsay(LANG(\"k1\", null))\n";
         assert_eq!(
             fold_macro_calls(multiline, &fold),
             "var/h = {\"<a title=\"x>\nLANG(\"k0\", null)\n\"}\nsay(LANG(...))\n"

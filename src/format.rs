@@ -41,10 +41,7 @@ impl TokenBudget {
     pub fn try_push_item(&mut self, block: &str) -> bool {
         self.total += 1;
         let cost = estimate_tokens(block);
-        if self.max_tokens > 0
-            && self.shown > 0
-            && self.used_tokens + cost > self.max_tokens
-        {
+        if self.max_tokens > 0 && self.shown > 0 && self.used_tokens + cost > self.max_tokens {
             self.truncated = true;
             return false;
         }

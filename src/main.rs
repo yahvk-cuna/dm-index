@@ -92,7 +92,11 @@ fn run() -> Result<()> {
             let stats = build_index_with_context(ctx, dme_path, root, &db_path)?;
             eprintln!(
                 "dm-index: indexed {} ({} types, {} procs, {} macros) in {}ms",
-                stats.dme_rel, stats.type_count, stats.proc_count, stats.macro_count, stats.elapsed_ms
+                stats.dme_rel,
+                stats.type_count,
+                stats.proc_count,
+                stats.macro_count,
+                stats.elapsed_ms
             );
         }
     } else if !db_path.exists() {

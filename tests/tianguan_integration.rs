@@ -93,7 +93,8 @@ fn tianguan_modular_override_chain_type_and_proc_slicing() {
     let defines = "code/__DEFINES/reagents.dm";
     let base_reagents = "code/modules/reagents/chemistry/reagents.dm";
     let medicine = "code/modules/reagents/chemistry/reagents/medicine_reagents.dm";
-    let skyrat = "modular_skyrat/master_files/code/modules/reagents/medicine_reagents/medicine_reagents.dm";
+    let skyrat =
+        "modular_skyrat/master_files/code/modules/reagents/medicine_reagents/medicine_reagents.dm";
     let zh = "modular_zh/modules/i18n/reagents_override.dm";
     let zubbers = "modular_zubbers/code/modules/reagents/medicine_override.dm";
 
@@ -230,7 +231,9 @@ fn tianguan_modular_override_chain_type_and_proc_slicing() {
     let i_zubbers = sliced.find(zubbers).expect("missing zubbers override");
     let i_zh = sliced.find(zh).expect("missing zh override");
     let i_medicine = sliced.find(medicine).expect("missing medicine impl");
-    let i_base = sliced.find(base_reagents).expect("missing base reagent impl");
+    let i_base = sliced
+        .find(base_reagents)
+        .expect("missing base reagent impl");
     assert!(
         i_zubbers < i_zh && i_zh < i_medicine && i_medicine < i_base,
         "unexpected override/parent order:\n{sliced}"
@@ -377,16 +380,26 @@ fn tianguan_signal_and_recipe_cross_system_refs() {
     );
     repo.write_dme(
         "tgstation.dme",
-        &[signals, reagents, mob_life, allergic, zubbers_allergy, recipes],
+        &[
+            signals,
+            reagents,
+            mob_life,
+            allergic,
+            zubbers_allergy,
+            recipes,
+        ],
     );
 
     let db = repo.db_path();
     run_ok(dm_index_cmd(repo.path(), &db).args(["--dme", "tgstation.dme", "index"]));
 
-    let tick_refs = run_json(
-        dm_index_cmd(repo.path(), &db)
-            .args(["--json", "refs", "COMSIG_MOB_REAGENT_TICK", "--kind", "macro"]),
-    );
+    let tick_refs = run_json(dm_index_cmd(repo.path(), &db).args([
+        "--json",
+        "refs",
+        "COMSIG_MOB_REAGENT_TICK",
+        "--kind",
+        "macro",
+    ]));
     let tick_files: Vec<&str> = tick_refs["items"]
         .as_array()
         .unwrap()
@@ -398,17 +411,15 @@ fn tianguan_signal_and_recipe_cross_system_refs() {
         "expected both mob_life.dm and allergic.dm in {tick_files:?}"
     );
 
-    let stop_refs = run_json(
-        dm_index_cmd(repo.path(), &db).args([
-            "--json",
-            "refs",
-            "COMSIG_MOB_STOP_REAGENT_METABOLISM",
-            "--kind",
-            "macro",
-            "--file",
-            "modular_zubbers/",
-        ]),
-    );
+    let stop_refs = run_json(dm_index_cmd(repo.path(), &db).args([
+        "--json",
+        "refs",
+        "COMSIG_MOB_STOP_REAGENT_METABOLISM",
+        "--kind",
+        "macro",
+        "--file",
+        "modular_zubbers/",
+    ]));
     let stop_files: Vec<&str> = stop_refs["items"]
         .as_array()
         .unwrap()
@@ -417,15 +428,13 @@ fn tianguan_signal_and_recipe_cross_system_refs() {
         .collect();
     assert_eq!(stop_files, vec![zubbers_allergy]);
 
-    let caramel_refs = run_json(
-        dm_index_cmd(repo.path(), &db).args([
-            "--json",
-            "refs",
-            "/datum/reagent/consumable/caramel",
-            "--kind",
-            "type",
-        ]),
-    );
+    let caramel_refs = run_json(dm_index_cmd(repo.path(), &db).args([
+        "--json",
+        "refs",
+        "/datum/reagent/consumable/caramel",
+        "--kind",
+        "type",
+    ]));
     assert!(
         caramel_refs["items"]
             .as_array()
@@ -435,15 +444,13 @@ fn tianguan_signal_and_recipe_cross_system_refs() {
         "expected caramel ref in {recipes}: {caramel_refs}"
     );
 
-    let epi_refs = run_json(
-        dm_index_cmd(repo.path(), &db).args([
-            "--json",
-            "refs",
-            "/datum/reagent/medicine/epinephrine",
-            "--kind",
-            "type",
-        ]),
-    );
+    let epi_refs = run_json(dm_index_cmd(repo.path(), &db).args([
+        "--json",
+        "refs",
+        "/datum/reagent/medicine/epinephrine",
+        "--kind",
+        "type",
+    ]));
     assert!(
         epi_refs["items"]
             .as_array()
@@ -453,9 +460,8 @@ fn tianguan_signal_and_recipe_cross_system_refs() {
         "expected epinephrine ref in {allergic}: {epi_refs}"
     );
 
-    let recipe_outline = run_json(
-        dm_index_cmd(repo.path(), &db).args(["--json", "file", "recipes/others.dm"]),
-    );
+    let recipe_outline =
+        run_json(dm_index_cmd(repo.path(), &db).args(["--json", "file", "recipes/others.dm"]));
     assert_eq!(recipe_outline["file"], recipes);
     assert!(
         recipe_outline["types"]
@@ -503,26 +509,31 @@ fn tianguan_cli_lifecycle_auto_rebuild_no_auto_index_and_budget_guard() {
             .success()
     );
     assert!(
-        !run_cmd(
-            dm_index_cmd(repo.path(), &db)
-                .args(["--dme", "tgstation.dme", "--no-auto-index", "find", "saline"])
-        )
+        !run_cmd(dm_index_cmd(repo.path(), &db).args([
+            "--dme",
+            "tgstation.dme",
+            "--no-auto-index",
+            "find",
+            "saline"
+        ]))
         .status
         .success()
     );
 
     // Explicit index builds DB cleanly.
-    let built = run_json(
-        dm_index_cmd(repo.path(), &db).args(["--dme", "tgstation.dme", "--json", "index"]),
-    );
+    let built = run_json(dm_index_cmd(repo.path(), &db).args([
+        "--dme",
+        "tgstation.dme",
+        "--json",
+        "index",
+    ]));
     assert_eq!(built["rebuilt"], true);
     assert_eq!(built["stale"], false);
     assert_eq!(built["dirty"], false);
 
     // Re-running index without --force is a no-op.
-    let up_to_date = run_ok(
-        dm_index_cmd(repo.path(), &db).args(["--dme", "tgstation.dme", "index"]),
-    );
+    let up_to_date =
+        run_ok(dm_index_cmd(repo.path(), &db).args(["--dme", "tgstation.dme", "index"]));
     assert!(
         up_to_date.contains("index up-to-date"),
         "expected up-to-date message, got:\n{up_to_date}"
@@ -544,19 +555,25 @@ fn tianguan_cli_lifecycle_auto_rebuild_no_auto_index_and_budget_guard() {
     assert_eq!(stale_status["dirty"], false);
 
     assert!(
-        !run_cmd(
-            dm_index_cmd(repo.path(), &db)
-                .args(["--dme", "tgstation.dme", "--no-auto-index", "find", "cryoxadone"])
-        )
+        !run_cmd(dm_index_cmd(repo.path(), &db).args([
+            "--dme",
+            "tgstation.dme",
+            "--no-auto-index",
+            "find",
+            "cryoxadone"
+        ]))
         .status
         .success()
     );
 
     // Auto-index rebuilds seamlessly on query.
-    let found = run_json(
-        dm_index_cmd(repo.path(), &db)
-            .args(["--dme", "tgstation.dme", "--json", "find", "cryoxadone"]),
-    );
+    let found = run_json(dm_index_cmd(repo.path(), &db).args([
+        "--dme",
+        "tgstation.dme",
+        "--json",
+        "find",
+        "cryoxadone",
+    ]));
     assert!(
         found["items"]
             .as_array()
@@ -567,18 +584,24 @@ fn tianguan_cli_lifecycle_auto_rebuild_no_auto_index_and_budget_guard() {
     );
 
     // Budget guard truncates compact JSON at --max-tokens 60 and disables truncation at 0.
-    let truncated_raw = run_ok(
-        dm_index_cmd(repo.path(), &db)
-            .args(["--max-tokens", "60", "--json", "find", "reagent"]),
-    );
+    let truncated_raw = run_ok(dm_index_cmd(repo.path(), &db).args([
+        "--max-tokens",
+        "60",
+        "--json",
+        "find",
+        "reagent",
+    ]));
     assert!(!truncated_raw.contains("\n  "), "expected compact JSON");
     let truncated: Value = serde_json::from_str(&truncated_raw).expect("valid JSON");
     assert_eq!(truncated["truncated"], true);
 
-    let unlimited = run_json(
-        dm_index_cmd(repo.path(), &db)
-            .args(["--max-tokens", "0", "--json", "find", "reagent"]),
-    );
+    let unlimited = run_json(dm_index_cmd(repo.path(), &db).args([
+        "--max-tokens",
+        "0",
+        "--json",
+        "find",
+        "reagent",
+    ]));
     assert_eq!(unlimited["truncated"], false);
     assert!(unlimited["items"].as_array().unwrap().len() >= 20);
 }
@@ -627,28 +650,43 @@ fn tianguan_ambiguous_symbols_and_conditional_macro_redefinition() {
     // Ambiguous short name reports both medicine and inverse lidocaine.
     let amb = run_json(dm_index_cmd(repo.path(), &db).args(["--json", "type", "lidocaine"]));
     let amb_str = amb["ambiguous"].to_string();
-    assert!(amb_str.contains("/datum/reagent/medicine/lidocaine"), "{amb}");
-    assert!(amb_str.contains("/datum/reagent/inverse/lidocaine"), "{amb}");
+    assert!(
+        amb_str.contains("/datum/reagent/medicine/lidocaine"),
+        "{amb}"
+    );
+    assert!(
+        amb_str.contains("/datum/reagent/inverse/lidocaine"),
+        "{amb}"
+    );
 
     // Partial qualified path resolves uniquely.
-    let unique = run_json(
-        dm_index_cmd(repo.path(), &db).args(["--json", "type", "/medicine/lidocaine"]),
+    let unique =
+        run_json(dm_index_cmd(repo.path(), &db).args(["--json", "type", "/medicine/lidocaine"]));
+    assert_eq!(
+        unique["items"][0]["path"],
+        "/datum/reagent/medicine/lidocaine"
     );
-    assert_eq!(unique["items"][0]["path"], "/datum/reagent/medicine/lidocaine");
 
     // --owner isolates the inverse proc implementation.
-    let inverse_proc = run_ok(
-        dm_index_cmd(repo.path(), &db).args(["proc", "on_mob_life", "--owner", "inverse", "--code"]),
-    );
+    let inverse_proc = run_ok(dm_index_cmd(repo.path(), &db).args([
+        "proc",
+        "on_mob_life",
+        "--owner",
+        "inverse",
+        "--code",
+    ]));
     assert!(inverse_proc.contains("inverse_lidocaine"));
     assert!(!inverse_proc.contains("medicine_lidocaine"));
 
     // Conditional #ifdef + #undef + #define keeps full load_order history, ending on Tianguan override.
-    let blood_macro = run_json(
-        dm_index_cmd(repo.path(), &db).args(["--json", "macro", "BLOOD_VOLUME_NORMAL"]),
-    );
+    let blood_macro =
+        run_json(dm_index_cmd(repo.path(), &db).args(["--json", "macro", "BLOOD_VOLUME_NORMAL"]));
     let defs = blood_macro["items"].as_array().expect("macro items array");
-    assert_eq!(defs.len(), 2, "expected base and override definitions: {blood_macro}");
+    assert_eq!(
+        defs.len(),
+        2,
+        "expected base and override definitions: {blood_macro}"
+    );
     assert_eq!(defs[0]["body"], "560");
     assert_eq!(defs[0]["file"], blood);
     assert_eq!(defs[1]["body"], "600");
