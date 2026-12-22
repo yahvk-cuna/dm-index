@@ -272,6 +272,86 @@ fn find_var_initializer_range(
         })
 }
 
+fn assign_file_segments(
+    file_id: i64,
+    includes_by_file: &HashMap<i64, Vec<(u32, i64)>>,
+    next_seg: &mut i64,
+    visiting: &mut HashSet<i64>,
+    file_segments: &mut HashMap<i64, Vec<(u32, i64)>>,
+) {
+    if !visiting.insert(file_id) {
+        return;
+    }
+    let mut segs = Vec::new();
+    if let Some(children) = includes_by_file.get(&file_id) {
+        for &(inc_line, child_fid) in children {
+            let seg = *next_seg;
+            *next_seg += 1;
+            segs.push((inc_line, seg));
+            assign_file_segments(
+                child_fid,
+                includes_by_file,
+                next_seg,
+                visiting,
+                file_segments,
+            );
+        }
+    }
+    let tail = *next_seg;
+    *next_seg += 1;
+    segs.push((u32::MAX, tail));
+    file_segments.entry(file_id).or_insert(segs);
+    visiting.remove(&file_id);
+}
+
+fn build_file_segments(
+    root_fid: Option<i64>,
+    file_count: i64,
+    includes_by_file: &HashMap<i64, Vec<(u32, i64)>>,
+) -> HashMap<i64, Vec<(u32, i64)>> {
+    let mut file_segments = HashMap::new();
+    let mut visiting = HashSet::new();
+    let mut next_seg = 1i64;
+    if let Some(rfid) = root_fid {
+        assign_file_segments(
+            rfid,
+            includes_by_file,
+            &mut next_seg,
+            &mut visiting,
+            &mut file_segments,
+        );
+    }
+    for fid in 1..=file_count {
+        if !file_segments.contains_key(&fid) {
+            assign_file_segments(
+                fid,
+                includes_by_file,
+                &mut next_seg,
+                &mut visiting,
+                &mut file_segments,
+            );
+        }
+    }
+    file_segments
+}
+
+fn compute_load_order(
+    file_segments: &HashMap<i64, Vec<(u32, i64)>>,
+    file_id: Option<i64>,
+    line: Option<i64>,
+) -> i64 {
+    let line_num = line.unwrap_or(0);
+    let seg_id = file_id
+        .and_then(|id| file_segments.get(&id))
+        .map(|segs| {
+            let line_u32 = u32::try_from(line_num).unwrap_or(0);
+            let idx = segs.partition_point(|&(end_line, _)| end_line < line_u32);
+            segs[idx].1
+        })
+        .unwrap_or(0);
+    seg_id * 1_000_000 + line_num
+}
+
 #[derive(Debug)]
 pub enum EnsureIndexResult {
     UpToDate,
@@ -336,7 +416,20 @@ pub fn build_index_with_context(
         parser.annotate_to(&mut annotations);
         parser.parse_object_tree()
     };
+    let mut raw_includes: Vec<(dm::FileId, u32, PathBuf)> = Vec::new();
     if let Some(pp_ann) = pp.take_annotations() {
+        for (ann_range, ann) in pp_ann.iter() {
+            if let dm::annotation::Annotation::Include(target_path) = ann
+                && !ann_range.start.is_builtins()
+                && ann_range.start.file != dm::FileId::UNKNOWN
+            {
+                raw_includes.push((
+                    ann_range.start.file,
+                    ann_range.start.line,
+                    target_path.clone(),
+                ));
+            }
+        }
         annotations.merge(pp_ann);
     }
     let define_history = pp.finalize();
@@ -381,7 +474,6 @@ pub fn build_index_with_context(
     create_schema(&conn)?;
 
     let mut file_id_map: HashMap<String, i64> = HashMap::new();
-    let mut file_order_map: HashMap<i64, i64> = HashMap::new();
     let mut file_loc_cache: HashMap<dm::FileId, (Option<i64>, String)> = HashMap::new();
     let mut file_lex_cache: HashMap<String, LexedSource> = HashMap::new();
 
@@ -410,12 +502,31 @@ pub fn build_index_with_context(
                     let order = next_id;
                     stmt_file.execute(params![id, e.key(), order])?;
                     e.insert(id);
-                    file_order_map.insert(id, order);
                     next_id += 1;
                     file_count += 1;
                 }
             }
         }
+
+        let mut includes_by_file: HashMap<i64, Vec<(u32, i64)>> = HashMap::new();
+        for (parent_file, inc_line, child_path) in &raw_includes {
+            let parent_p = context.file_path(*parent_file);
+            let parent_rel = to_rel_path(&parent_p, root, canon_root.as_deref());
+            let child_rel = to_rel_path(child_path, root, canon_root.as_deref());
+            if let (Some(&parent_fid), Some(&child_fid)) =
+                (file_id_map.get(&parent_rel), file_id_map.get(&child_rel))
+            {
+                includes_by_file
+                    .entry(parent_fid)
+                    .or_default()
+                    .push((*inc_line, child_fid));
+            }
+        }
+        for children in includes_by_file.values_mut() {
+            children.sort_by_key(|&(line, _)| line);
+        }
+        let root_fid = file_id_map.get(&dme_rel).copied();
+        let file_segments = build_file_segments(root_fid, file_count as i64, &includes_by_file);
 
         let mut resolve_loc = |loc: dm::Location| -> (Option<i64>, Option<i64>, Option<String>) {
             if loc.is_builtins() || loc.file == dm::FileId::UNKNOWN {
@@ -476,11 +587,7 @@ pub fn build_index_with_context(
                     continue;
                 }
                 let (fid, line_opt, rel_opt) = resolve_loc(define.location);
-                let file_order = fid
-                    .and_then(|id| file_order_map.get(&id).copied())
-                    .unwrap_or(0);
-                let line_num = line_opt.unwrap_or(0);
-                let load_order = file_order * 1_000_000 + line_num;
+                let load_order = compute_load_order(&file_segments, fid, line_opt);
                 let params_str = if define.params.is_empty() && !define.variadic {
                     None
                 } else {
@@ -575,11 +682,7 @@ pub fn build_index_with_context(
                         .declaration
                         .as_ref()
                         .and_then(|d| resolve_loc(d.location).0);
-                    let file_order = vfid
-                        .and_then(|id| file_order_map.get(&id).copied())
-                        .unwrap_or(0);
-                    let line_num = vline.unwrap_or(0);
-                    let load_order = file_order * 1_000_000 + line_num;
+                    let load_order = compute_load_order(&file_segments, vfid, vline);
                     let is_decl = if tvar.declaration.is_some() { 1 } else { 0 };
                     let var_type = tvar
                         .declaration
@@ -680,8 +783,8 @@ pub fn build_index_with_context(
                         else {
                             continue;
                         };
-                        let file_order = file_order_map.get(&fid).copied().unwrap_or(0);
-                        let load_order = file_order * 1_000_000 + line_start_i64;
+                        let load_order =
+                            compute_load_order(&file_segments, Some(fid), Some(line_start_i64));
                         let params_str = pval
                             .parameters
                             .iter()

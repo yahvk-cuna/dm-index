@@ -959,7 +959,7 @@ pub fn cmd_type(
                 UNION ALL
                 SELECT file_id, load_order AS lo FROM type_vars WHERE type_path = ?1 AND file_id IS NOT NULL
                 UNION ALL
-                SELECT decl_file_id AS file_id, 0 AS lo FROM type_vars WHERE type_path = ?1 AND decl_file_id IS NOT NULL
+                SELECT decl_file_id AS file_id, 0 AS lo FROM type_vars WHERE type_path = ?1 AND decl_file_id IS NOT NULL AND (file_id IS NULL OR decl_file_id != file_id)
                 UNION ALL
                 SELECT file_id, load_order AS lo FROM procs WHERE owner_path = ?1
              ) src JOIN files f ON src.file_id = f.id
@@ -1018,7 +1018,7 @@ pub fn cmd_type(
                 "SELECT p.name, p.is_verb, p.params, f.rel_path, p.line_start, p.line_end
                  FROM procs p JOIN files f ON p.file_id = f.id
                  WHERE p.owner_path = ?1
-                 ORDER BY p.load_order, p.override_index",
+                 ORDER BY p.override_index, p.load_order",
             )?;
             for sp in &scope_paths {
                 let iter = stmt_p.query_map([sp], |r| {
@@ -3844,5 +3844,160 @@ mod tests {
         )
         .unwrap();
         assert_eq!(empty, "0 rows\n");
+    }
+
+    #[test]
+    fn nested_include_preserves_load_order_for_procs_macros_and_override_files() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        std::fs::write(dir.path().join("test.dme"), "#include \"a.dm\"\n").unwrap();
+        std::fs::write(
+            dir.path().join("b.dm"),
+            indoc! {r#"
+                #undef NESTED_VAL
+                #define NESTED_VAL 2
+                /datum/nested_widget/run()
+                    . = ..()
+                    return . + 10
+                /datum/after_only
+                    var/base = 1
+            "#},
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("a.dm"),
+            indoc! {r#"
+                #define NESTED_VAL 1
+                /datum/nested_widget
+                /datum/nested_widget/proc/run()
+                    return 1
+                #include "b.dm"
+                #undef NESTED_VAL
+                #define NESTED_VAL 3
+                /datum/nested_widget/run()
+                    . = ..()
+                    return . + NESTED_VAL
+                /datum/after_only
+                    var/extra = 2
+            "#},
+        )
+        .unwrap();
+
+        let db_path = dir.path().join("index.sqlite");
+        build_index(dir.path(), Some(&dir.path().join("test.dme")), &db_path).unwrap();
+        let conn = open_readonly(&db_path).unwrap();
+        let jopts = QueryOpts {
+            root: dir.path(),
+            json: true,
+            max_tokens: 4000,
+            fold_macros: &[],
+        };
+
+        // 1. procs.load_order must strictly align with override_index across nested #include.
+        let mut stmt = conn
+            .prepare(
+                "SELECT f.rel_path, p.line_start, p.override_index, p.load_order
+                 FROM procs p JOIN files f ON p.file_id = f.id
+                 WHERE p.owner_path = '/datum/nested_widget' AND p.name = 'run'
+                 ORDER BY p.override_index",
+            )
+            .unwrap();
+        let proc_rows: Vec<(String, i64, i64, i64)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(proc_rows.len(), 3);
+        assert_eq!(proc_rows[0].0, "a.dm");
+        assert_eq!(proc_rows[1].0, "b.dm");
+        assert_eq!(proc_rows[2].0, "a.dm");
+        assert!(
+            proc_rows[0].3 < proc_rows[1].3 && proc_rows[1].3 < proc_rows[2].3,
+            "load_order must increase with override_index: {proc_rows:?}"
+        );
+
+        // 2. cmd_type must pick the final post-include override in a.dm, not b.dm.
+        let type_json = cmd_type(
+            &conn,
+            &jopts,
+            &["/datum/nested_widget".to_owned()],
+            false,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        let type_val: serde_json::Value = serde_json::from_str(&type_json).unwrap();
+        let run_proc = &type_val["items"][0]["procs"][0];
+        assert_eq!(run_proc["name"], "run");
+        assert_eq!(run_proc["file"], "a.dm");
+        assert_eq!(run_proc["line_start"], proc_rows[2].1);
+        assert_eq!(run_proc["override_count"], 3);
+
+        // 3. override_files for /datum/after_only must order b.dm (defining) before a.dm (post-include).
+        let after_json = cmd_type(
+            &conn,
+            &jopts,
+            &["/datum/after_only".to_owned()],
+            false,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        let after_val: serde_json::Value = serde_json::from_str(&after_json).unwrap();
+        let ov_files: Vec<&str> = after_val["items"][0]["override_files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(ov_files, vec!["b.dm", "a.dm"]);
+
+        // 4. cmd_macro must list NESTED_VAL definitions in true chronological order: 1 -> 2 -> 3.
+        let macro_json = cmd_macro(&conn, &jopts, &["NESTED_VAL".to_owned()]).unwrap();
+        let macro_val: serde_json::Value = serde_json::from_str(&macro_json).unwrap();
+        let bodies: Vec<&str> = macro_val["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["body"].as_str().unwrap())
+            .collect();
+        assert_eq!(bodies, vec!["1", "2", "3"]);
+
+        // 5. cmd_find must point NESTED_VAL to the latest post-include definition in a.dm (line 7).
+        let find_json = cmd_find(
+            &conn,
+            &jopts,
+            "NESTED_VAL",
+            Some(SymbolKind::Macro),
+            None,
+            10,
+        )
+        .unwrap();
+        let find_val: serde_json::Value = serde_json::from_str(&find_json).unwrap();
+        assert_eq!(find_val["items"][0]["file"], "a.dm");
+        assert_eq!(find_val["items"][0]["line"], 7);
+
+        // 6. cmd_proc --with-parents must resolve the latest NESTED_VAL (= 3) and parent chain.
+        let proc_json = cmd_proc(
+            &conn,
+            &jopts,
+            &["/datum/nested_widget/proc/run".to_owned()],
+            None,
+            None,
+            true,
+            false,
+            true,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        let proc_val: serde_json::Value = serde_json::from_str(&proc_json).unwrap();
+        let top = &proc_val["items"][0];
+        assert_eq!(top["file"], "a.dm");
+        assert_eq!(top["override_index"], 2);
+        assert_eq!(top["macros"][0]["name"], "NESTED_VAL");
+        assert_eq!(top["macros"][0]["body"], "3");
     }
 }
