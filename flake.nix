@@ -48,7 +48,7 @@
 
             meta = with pkgs.lib; {
               description = "Token-efficient DreamMaker codebase indexer and symbol slicer";
-              license = licenses.gpl3Only;
+              license = licenses.gpl3Plus;
               mainProgram = "dm-index";
             };
           };

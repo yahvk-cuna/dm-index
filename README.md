@@ -33,3 +33,7 @@ dm-index --root /path/to/repo file code/modules/reagents/chemistry/reagents/medi
 dm-index --root /path/to/repo find cryo_cell
 dm-index --root /path/to/repo children /datum/reagent/medicine --depth 2
 ```
+
+## License
+
+Licensed under [GPL-3.0-or-later](LICENSE).
