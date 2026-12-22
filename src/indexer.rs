@@ -9,7 +9,7 @@ use rusqlite::{Connection, params};
 
 use crate::db::{
     IndexBuildLock, SCHEMA_VERSION, create_indexes, create_schema, file_mtime_secs,
-    git_head_commit, is_index_stale, normalize_rel_path,
+    git_head_commit, is_index_stale, to_rel_path,
 };
 use crate::slicer::{
     LexedSource, extract_macro_arg_refs_in_lex, extract_var_raw_expr_in_lex, last_code_line_in_lex,
@@ -40,23 +40,6 @@ pub fn prepare_context(root: &Path, explicit_dme: Option<&Path>) -> Result<(dm::
         .configure(&target)
         .map_err(|e| anyhow!("failed to detect .dme under {}: {}", target.display(), e))?;
     Ok((ctx, dme))
-}
-
-fn to_rel_path(path: &Path, root: &Path, canon_root: Option<&Path>) -> String {
-    if let Ok(rel) = path.strip_prefix(root) {
-        return normalize_rel_path(&rel.to_string_lossy());
-    }
-    if let Some(cr) = canon_root {
-        if let Ok(rel) = path.strip_prefix(cr) {
-            return normalize_rel_path(&rel.to_string_lossy());
-        }
-        if let Ok(cp) = fs::canonicalize(path)
-            && let Ok(rel) = cp.strip_prefix(cr)
-        {
-            return normalize_rel_path(&rel.to_string_lossy());
-        }
-    }
-    normalize_rel_path(&path.to_string_lossy())
 }
 
 fn read_file_lex_cached<'a>(

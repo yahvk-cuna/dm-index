@@ -149,10 +149,16 @@ fn read_source_lines(root: &Path, rel_path: &str) -> Result<Vec<String>> {
         .collect())
 }
 
-pub fn cmd_status(conn: &Connection, opts: &QueryOpts, db_path: &Path) -> Result<String> {
+pub fn cmd_status(
+    conn: &Connection,
+    opts: &QueryOpts,
+    db_path: &Path,
+    expected_dme: Option<&Path>,
+) -> Result<String> {
     let dme_rel = get_meta(conn, "dme_path")?.unwrap_or_default();
     let dme_abs = opts.root.join(&dme_rel);
-    let stale = is_index_stale(db_path, opts.root, &dme_abs)?;
+    let check_dme = expected_dme.unwrap_or(dme_abs.as_path());
+    let stale = is_index_stale(db_path, opts.root, check_dme)?;
     let dirty = git_is_dirty(opts.root).unwrap_or(false);
     let recorded_head = get_meta(conn, "head_commit")?.unwrap_or_default();
     let current_head = git_head_commit(opts.root).unwrap_or_default();
@@ -3172,14 +3178,21 @@ mod tests {
         };
 
         let clean: serde_json::Value =
-            serde_json::from_str(&cmd_status(&conn, &jopts, &db_path).unwrap()).unwrap();
+            serde_json::from_str(&cmd_status(&conn, &jopts, &db_path, None).unwrap()).unwrap();
         assert_eq!(clean["dirty"], false);
+        assert_eq!(clean["stale"], false);
+
+        let other_dme = dir.path().join("other.dme");
+        let switched_dme: serde_json::Value =
+            serde_json::from_str(&cmd_status(&conn, &jopts, &db_path, Some(&other_dme)).unwrap())
+                .unwrap();
+        assert_eq!(switched_dme["stale"], true);
 
         fs::write(dir.path().join("code/a.dm"), "/datum/a\n/datum/b\n").unwrap();
         let dirty_j: serde_json::Value =
-            serde_json::from_str(&cmd_status(&conn, &jopts, &db_path).unwrap()).unwrap();
+            serde_json::from_str(&cmd_status(&conn, &jopts, &db_path, None).unwrap()).unwrap();
         assert_eq!(dirty_j["dirty"], true);
-        let dirty_t = cmd_status(&conn, &topts, &db_path).unwrap();
+        let dirty_t = cmd_status(&conn, &topts, &db_path, None).unwrap();
         assert!(
             dirty_t.contains("dirty=true"),
             "expected dirty=true in:\n{dirty_t}"
@@ -3250,7 +3263,7 @@ mod tests {
         };
 
         let all_cmds = [
-            cmd_status(&conn, &jopts, &db_path).unwrap(),
+            cmd_status(&conn, &jopts, &db_path, None).unwrap(),
             cmd_find(&conn, &jopts, "unique", None, None, 10).unwrap(),
             cmd_file(&conn, &jopts, "code/a.dm").unwrap(),
             cmd_type(
@@ -3417,7 +3430,7 @@ mod tests {
         );
 
         let sj: serde_json::Value =
-            serde_json::from_str(&cmd_status(&conn, &jopts, &db_path).unwrap()).unwrap();
+            serde_json::from_str(&cmd_status(&conn, &jopts, &db_path, None).unwrap()).unwrap();
         for key in ["files", "types", "procs", "vars", "macros", "refs"] {
             assert!(
                 sj[key].is_u64(),

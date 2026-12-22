@@ -21,7 +21,11 @@ use crate::query::{
     cmd_sql, cmd_status, cmd_type,
 };
 
-fn print_up_to_date(cli: &Cli, db_path: &std::path::Path) -> Result<()> {
+fn print_up_to_date(
+    cli: &Cli,
+    db_path: &std::path::Path,
+    expected_dme: Option<&std::path::Path>,
+) -> Result<()> {
     if cli.json {
         let conn = open_readonly(db_path)?;
         let opts = QueryOpts {
@@ -30,7 +34,7 @@ fn print_up_to_date(cli: &Cli, db_path: &std::path::Path) -> Result<()> {
             max_tokens: cli.max_tokens,
             fold_macros: &cli.fold_macros,
         };
-        print!("{}", cmd_status(&conn, &opts, db_path)?);
+        print!("{}", cmd_status(&conn, &opts, db_path, expected_dme)?);
     } else {
         println!("index up-to-date: {}", db_path.display());
     }
@@ -54,13 +58,16 @@ fn run() -> Result<()> {
     }
 
     let root = cli.root.as_path();
-    let db_path = cli.db.clone().unwrap_or_else(|| default_db_path(root));
 
     if let Command::Index { force } = &cli.command {
         let (ctx, dme_path) = prepare_context(root, cli.dme.as_deref())?;
+        let db_path = cli
+            .db
+            .clone()
+            .unwrap_or_else(|| default_db_path(root, &dme_path));
         let stats = match ensure_index(
             ctx,
-            dme_path,
+            dme_path.clone(),
             root,
             &db_path,
             *force,
@@ -73,7 +80,7 @@ fn run() -> Result<()> {
             || {},
         )? {
             EnsureIndexResult::UpToDate | EnsureIndexResult::WaitedAndUpToDate => {
-                return print_up_to_date(&cli, &db_path);
+                return print_up_to_date(&cli, &db_path, Some(&dme_path));
             }
             EnsureIndexResult::Built(stats) => stats,
         };
@@ -115,8 +122,25 @@ fn run() -> Result<()> {
     }
 
     // Auto-build or refresh stale index for query commands unless --no-auto-index or status.
-    if !matches!(cli.command, Command::Status) {
+    let (db_path, status_dme) = if matches!(cli.command, Command::Status) {
+        match (&cli.db, cli.dme.as_deref()) {
+            (Some(db), Some(explicit_dme)) => {
+                let (_, dme_path) = prepare_context(root, Some(explicit_dme))?;
+                (db.clone(), Some(dme_path))
+            }
+            (Some(db), None) => (db.clone(), None),
+            (None, explicit_dme) => {
+                let (_, dme_path) = prepare_context(root, explicit_dme)?;
+                let db = default_db_path(root, &dme_path);
+                (db, Some(dme_path))
+            }
+        }
+    } else {
         let (ctx, dme_path) = prepare_context(root, cli.dme.as_deref())?;
+        let db_path = cli
+            .db
+            .clone()
+            .unwrap_or_else(|| default_db_path(root, &dme_path));
         if cli.no_auto_index {
             if is_index_stale(&db_path, root, &dme_path)? {
                 return Err(anyhow!(
@@ -149,7 +173,10 @@ fn run() -> Result<()> {
                 stats.elapsed_ms
             );
         }
-    } else if !db_path.exists() {
+        (db_path, None)
+    };
+
+    if matches!(cli.command, Command::Status) && !db_path.exists() {
         return Err(anyhow!("index not found at {}", db_path.display()));
     }
 
@@ -163,7 +190,7 @@ fn run() -> Result<()> {
 
     let output = match &cli.command {
         Command::Index { .. } | Command::Cache { .. } => unreachable!(),
-        Command::Status => cmd_status(&conn, &opts, &db_path)?,
+        Command::Status => cmd_status(&conn, &opts, &db_path, status_dme.as_deref())?,
         Command::Find {
             query,
             kind,

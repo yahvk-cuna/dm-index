@@ -239,6 +239,7 @@ dependencies = [
  "dreammaker",
  "humansize",
  "indoc",
+ "path-clean",
  "rusqlite",
  "serde",
  "serde_json",
@@ -524,6 +525,12 @@ checksum = "7f59006ce1e204c30956638535b74d317bca99477b9356dfaec54c37f6f600ab"
 dependencies = [
  "num-traits",
 ]
+
+[[package]]
+name = "path-clean"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "17359afc20d7ab31fdb42bb844c8b3bb1dabd7dcf7e68428492da7f16966fcef"
 
 [[package]]
 name = "phf"

@@ -8,6 +8,7 @@ use anyhow::{Context as _, Result};
 use humansize::{BINARY, format_size};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::Serialize;
+use xxhash_rust::xxh3::xxh3_64;
 
 pub const SCHEMA_VERSION: &str = "1";
 
@@ -20,16 +21,23 @@ pub fn default_cache_dir() -> PathBuf {
         .join("dm-index")
 }
 
-pub fn default_db_path(root: &Path) -> PathBuf {
+pub fn default_db_path(root: &Path, dme_path: &Path) -> PathBuf {
     let cache_dir = default_cache_dir();
-    let canonical = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let canon_root = fs::canonicalize(root).ok();
+    let canonical = canon_root.as_deref().unwrap_or(root);
     let name = canonical
         .file_name()
         .and_then(|n| n.to_str())
         .map(sanitize_repo_name)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "repo".to_owned());
-    let hash = fnv1a_64(canonical.to_string_lossy().as_bytes());
+    let dme_rel = to_rel_path(dme_path, root, canon_root.as_deref());
+    let canon_bytes = canonical.as_os_str().as_encoded_bytes();
+    let mut hash_input = Vec::with_capacity(canon_bytes.len() + 1 + dme_rel.len());
+    hash_input.extend_from_slice(canon_bytes);
+    hash_input.push(0);
+    hash_input.extend_from_slice(dme_rel.as_bytes());
+    let hash = xxh3_64(&hash_input);
     cache_dir.join(format!("{name}-{hash:016x}.sqlite"))
 }
 
@@ -47,21 +55,30 @@ fn sanitize_repo_name(name: &str) -> String {
     cleaned.trim_matches('_').to_owned()
 }
 
-fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x100000001b3);
+fn path_to_posix_string(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    if s == "." {
+        String::new()
+    } else {
+        s.replace('\\', "/")
     }
-    hash
 }
 
 pub fn normalize_rel_path(path: &str) -> String {
-    let mut s = path.replace('\\', "/");
-    while let Some(stripped) = s.strip_prefix("./") {
-        s = stripped.to_owned();
+    path_to_posix_string(&path_clean::clean(path.replace('\\', "/")))
+}
+
+pub fn to_rel_path(path: &Path, root: &Path, canon_root: Option<&Path>) -> String {
+    if let Some(cr) = canon_root
+        && let Ok(cp) = fs::canonicalize(path)
+        && let Ok(r) = cp.strip_prefix(cr)
+    {
+        return path_to_posix_string(r);
     }
-    s
+    let clean_path = path_clean::clean(path);
+    let clean_root = path_clean::clean(root);
+    let rel = clean_path.strip_prefix(&clean_root).unwrap_or(&clean_path);
+    path_to_posix_string(rel)
 }
 
 pub fn git_head_commit(root: &Path) -> Option<String> {
@@ -197,12 +214,19 @@ pub fn is_index_stale(db_path: &Path, root: &Path, dme_path: &Path) -> Result<bo
     if ver != SCHEMA_VERSION {
         return Ok(true);
     }
-    let cur_root = fs::canonicalize(root)
-        .unwrap_or_else(|_| root.to_path_buf())
+    let canon_root = fs::canonicalize(root).ok();
+    let cur_root = canon_root
+        .as_deref()
+        .unwrap_or(root)
         .to_string_lossy()
         .into_owned();
     let recorded_root = get_meta(&conn, "root_dir")?;
     if recorded_root.as_deref() != Some(cur_root.as_str()) {
+        return Ok(true);
+    }
+    let cur_dme = to_rel_path(dme_path, root, canon_root.as_deref());
+    let recorded_dme = get_meta(&conn, "dme_path")?;
+    if recorded_dme.as_deref() != Some(cur_dme.as_str()) {
         return Ok(true);
     }
     if let Some(current_head) = git_head_commit(root) {
@@ -705,6 +729,96 @@ mod tests {
         assert!(
             is_index_stale(&db_path, root_b.path(), &dme_a).unwrap(),
             "switching --root must mark index stale"
+        );
+    }
+
+    #[test]
+    fn is_index_stale_detects_dme_switch() {
+        let dir = temp_dir();
+        fs::write(dir.path().join("a.dm"), "/datum/foo\n").unwrap();
+        fs::write(dir.path().join("b.dm"), "/datum/bar\n").unwrap();
+        let dme_a = dir.path().join("a.dme");
+        let dme_b = dir.path().join("b.dme");
+        fs::write(&dme_a, "#include \"a.dm\"\n").unwrap();
+        fs::write(&dme_b, "#include \"b.dm\"\n").unwrap();
+
+        let db_path = dir.path().join("idx.sqlite");
+        build_index(dir.path(), Some(&dme_a), &db_path).unwrap();
+
+        assert!(
+            !is_index_stale(&db_path, dir.path(), &dme_a).unwrap(),
+            "same --dme must be fresh"
+        );
+        assert!(
+            is_index_stale(&db_path, dir.path(), &dme_b).unwrap(),
+            "switching --dme on the same --db must mark index stale"
+        );
+    }
+
+    #[test]
+    fn default_db_path_separates_different_dme_entries() {
+        let dir = temp_dir();
+        let dme_a = dir.path().join("a.dme");
+        let dme_b = dir.path().join("b.dme");
+        fs::write(&dme_a, "").unwrap();
+        fs::write(&dme_b, "").unwrap();
+
+        let db_a = default_db_path(dir.path(), &dme_a);
+        let db_b = default_db_path(dir.path(), &dme_b);
+        assert_ne!(
+            db_a, db_b,
+            "different .dme entries under the same root should have distinct cache paths"
+        );
+        assert_eq!(
+            db_a,
+            default_db_path(dir.path(), Path::new("a.dme")),
+            "relative and absolute paths to the same .dme should hash identically"
+        );
+        assert_eq!(
+            db_a,
+            default_db_path(dir.path(), &dir.path().join("./a.dme")),
+            "paths with intermediate '.' segments should hash identically"
+        );
+
+        let sub = dir.path().join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let sub_dme = sub.join("c.dme");
+        fs::write(&sub_dme, "").unwrap();
+        assert_eq!(
+            default_db_path(dir.path(), &sub_dme),
+            default_db_path(dir.path(), Path::new("sub/./c.dme")),
+            "intermediate /./ in relative .dme path should normalize"
+        );
+        assert_eq!(
+            default_db_path(dir.path(), &dme_a),
+            default_db_path(dir.path(), &sub.join("../a.dme")),
+            "parent '..' segments inside root should canonicalize"
+        );
+    }
+
+    #[test]
+    fn normalize_rel_path_collapses_curdir_slashes_and_backslashes() {
+        assert_eq!(normalize_rel_path("./a/./b//c.dm"), "a/b/c.dm");
+        assert_eq!(normalize_rel_path("sub\\.\\a.dme"), "sub/a.dme");
+        assert_eq!(normalize_rel_path("code/sub/../a.dm"), "code/a.dm");
+        assert_eq!(normalize_rel_path("/abs/./dir//a.dme"), "/abs/dir/a.dme");
+        assert_eq!(normalize_rel_path("../outside/./a.dm"), "../outside/a.dm");
+        assert_eq!(normalize_rel_path("."), "");
+    }
+
+    #[test]
+    fn to_rel_path_cleans_before_strip_prefix_when_canonicalize_fails() {
+        assert_eq!(
+            to_rel_path(Path::new("./repo/sub/../a.dme"), Path::new("repo"), None),
+            "a.dme"
+        );
+        assert_eq!(
+            to_rel_path(
+                Path::new("/repo/sub/../../other/a.dme"),
+                Path::new("/repo"),
+                None
+            ),
+            "/other/a.dme"
         );
     }
 
