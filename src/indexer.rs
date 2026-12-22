@@ -12,7 +12,8 @@ use crate::db::{
     normalize_rel_path,
 };
 use crate::slicer::{
-    analyze_proc_slice, extract_expr_refs, find_proc_end_line, strip_comments,
+    LexedSource, analyze_proc_in_lex, extract_expr_refs, extract_var_raw_expr_in_lex,
+    find_proc_end_line_in_lex,
 };
 
 #[derive(Debug, Clone)]
@@ -59,125 +60,18 @@ fn to_rel_path(path: &Path, root: &Path, canon_root: Option<&Path>) -> String {
     normalize_rel_path(&path.to_string_lossy())
 }
 
-fn read_file_lines_cached<'a>(
-    cache: &'a mut HashMap<String, Vec<String>>,
+fn read_file_lex_cached<'a>(
+    cache: &'a mut HashMap<String, LexedSource>,
     root: &Path,
     rel_path: &str,
-) -> Option<&'a [String]> {
+) -> Option<&'a LexedSource> {
     if !cache.contains_key(rel_path) {
         let full = root.join(rel_path);
         let bytes = fs::read(&full).ok()?;
-        let text = String::from_utf8_lossy(&bytes);
-        let lines: Vec<String> = text.lines().map(|l| l.trim_end_matches('\r').to_owned()).collect();
-        cache.insert(rel_path.to_owned(), lines);
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        cache.insert(rel_path.to_owned(), LexedSource::new(text));
     }
-    cache.get(rel_path).map(Vec::as_slice)
-}
-
-fn truncate_utf8(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s[..end].to_owned()
-}
-
-fn expr_paren_delta(s: &str) -> i32 {
-    let bytes = s.as_bytes();
-    let mut i = 0usize;
-    let mut delta = 0i32;
-    let mut in_str: Option<u8> = None;
-    while i < bytes.len() {
-        if let Some(q) = in_str {
-            if bytes[i] == b'\\' {
-                if i + 1 < bytes.len() {
-                    if let Some(ch) = s[i + 1..].chars().next() {
-                        i += 1 + ch.len_utf8();
-                    } else {
-                        i += 1;
-                    }
-                } else {
-                    i += 1;
-                }
-                continue;
-            }
-            if bytes[i] == q {
-                in_str = None;
-            }
-            i += 1;
-            continue;
-        }
-        if bytes[i] == b'"' || bytes[i] == b'\'' {
-            in_str = Some(bytes[i]);
-            i += 1;
-            continue;
-        }
-        match bytes[i] {
-            b'(' | b'[' => delta += 1,
-            b')' | b']' => delta -= 1,
-            _ => {}
-        }
-        i += 1;
-    }
-    delta
-}
-
-fn extract_var_raw_expr(lines: &[String], line_1based: usize) -> Option<String> {
-    if line_1based == 0 || line_1based > lines.len() {
-        return None;
-    }
-    let first_line = &lines[line_1based - 1];
-    let stripped_first = strip_comments(first_line);
-    let eq_pos = stripped_first.find('=')?;
-    // Avoid `==`
-    if stripped_first.as_bytes().get(eq_pos + 1) == Some(&b'=') {
-        return None;
-    }
-    let first_expr = stripped_first[eq_pos + 1..].trim();
-    if first_expr.is_empty() {
-        return None;
-    }
-
-    let mut depth = expr_paren_delta(first_expr).max(0);
-    let mut continued = first_expr.ends_with('\\');
-    let mut combined = first_expr.trim_end_matches('\\').trim_end().to_owned();
-
-    let mut idx = line_1based; // 0-based index of next line
-    let max_lines = 20usize;
-    let mut taken = 1usize;
-    while (depth > 0 || continued) && idx < lines.len() && taken < max_lines && combined.len() < 512 {
-        let next_stripped = strip_comments(&lines[idx]);
-        let seg = next_stripped.trim();
-        idx += 1;
-        taken += 1;
-        if seg.is_empty() {
-            continued = false;
-            continue;
-        }
-        continued = seg.ends_with('\\');
-        let piece = seg.trim_end_matches('\\').trim();
-        if !piece.is_empty() {
-            if !combined.ends_with('(')
-                && !combined.ends_with('[')
-                && !piece.starts_with(')')
-                && !piece.starts_with(']')
-            {
-                combined.push(' ');
-            }
-            combined.push_str(piece);
-            depth = (depth + expr_paren_delta(piece)).max(0);
-        }
-    }
-
-    let final_expr = combined.trim();
-    if final_expr.is_empty() {
-        None
-    } else {
-        Some(truncate_utf8(final_expr, 512))
-    }
+    cache.get(rel_path)
 }
 
 fn collect_constant_prefabs(c: &dm::constants::Constant, out: &mut Vec<String>) {
@@ -299,7 +193,7 @@ pub fn build_index_with_context(
     let mut file_id_map: HashMap<String, i64> = HashMap::new();
     let mut file_order_map: HashMap<i64, i64> = HashMap::new();
     let mut file_loc_cache: HashMap<dm::FileId, (Option<i64>, String)> = HashMap::new();
-    let mut file_lines_cache: HashMap<String, Vec<String>> = HashMap::new();
+    let mut file_lex_cache: HashMap<String, LexedSource> = HashMap::new();
 
     let mut file_count = 0usize;
     let mut type_count = 0usize;
@@ -488,8 +382,10 @@ pub fn build_index_with_context(
                         .filter(|s| !s.is_empty());
                     let const_value = tvar.value.constant.as_ref().map(|c| c.to_string());
                     let raw_expr = match (vrel.as_deref(), vline) {
-                        (Some(rel), Some(l)) => read_file_lines_cached(&mut file_lines_cache, root, rel)
-                            .and_then(|lines| extract_var_raw_expr(lines, l as usize)),
+                        (Some(rel), Some(l)) => {
+                            read_file_lex_cached(&mut file_lex_cache, root, rel)
+                                .and_then(|lex| extract_var_raw_expr_in_lex(lex, l as usize))
+                        }
                         _ => None,
                     };
 
@@ -575,13 +471,13 @@ pub fn build_index_with_context(
                             .join(", ");
 
                         let (line_end_i64, has_parent_call) =
-                            if let Some(lines) =
-                                read_file_lines_cached(&mut file_lines_cache, root, &rel)
+                            if let Some(lex) =
+                                read_file_lex_cached(&mut file_lex_cache, root, &rel)
                             {
                                 let start_u = line_start_i64 as usize;
-                                let end_u = find_proc_end_line(lines, start_u);
-                                let (has_parent, refs) = analyze_proc_slice(
-                                    lines,
+                                let end_u = find_proc_end_line_in_lex(lex, start_u);
+                                let (has_parent, refs) = analyze_proc_in_lex(
+                                    lex,
                                     start_u,
                                     end_u,
                                     &known_macros,
@@ -700,28 +596,33 @@ pub fn build_index_with_context(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use indoc::indoc;
 
     #[test]
     fn extracts_multiline_list_var_initializer() {
-        let lines = vec![
-            "\tvar/list/items = list(".to_owned(),
-            "\t\t\"a\",".to_owned(),
-            "\t\t\"b\",".to_owned(),
-            "\t)".to_owned(),
-            "\tvar/next = 1".to_owned(),
-        ];
-        let expr = extract_var_raw_expr(&lines, 1).expect("expected raw expr");
+        let src = indoc! {r#"
+            var/list/items = list(
+                "a",
+                "b",
+            )
+            var/next = 1
+        "#}
+        .to_owned();
+        let lex = LexedSource::new(src);
+        let expr = extract_var_raw_expr_in_lex(&lex, 1).expect("expected raw expr");
         assert_eq!(expr, "list(\"a\", \"b\",)");
     }
 
     #[test]
     fn extracts_backslash_continued_var_initializer_without_comments() {
-        let lines = vec![
-            "\tvar/rate = 0.5 * \\ // half rate".to_owned(),
-            "\t\tREM // base multiplier".to_owned(),
-            "\tvar/next = 1".to_owned(),
-        ];
-        let expr = extract_var_raw_expr(&lines, 1).expect("expected raw expr");
+        let src = indoc! {r#"
+            var/rate = 0.5 * /* half rate */ \
+                REM // base multiplier
+            var/next = 1
+        "#}
+        .to_owned();
+        let lex = LexedSource::new(src);
+        let expr = extract_var_raw_expr_in_lex(&lex, 1).expect("expected raw expr");
         assert_eq!(expr, "0.5 * REM");
     }
 }

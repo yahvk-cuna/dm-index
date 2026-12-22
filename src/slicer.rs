@@ -1,11 +1,100 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
+use dreammaker as dm;
+use dm::Token;
+use dm::lexer::{Punctuation, Token};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtractedRef {
     pub symbol: String,
     pub kind: &'static str,
     pub line: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct SpanToken {
+    pub token: Token,
+    pub start_byte: usize,
+    pub end_byte: usize,
+    pub start_line: usize,
+    pub end_line: usize,
+}
+
+pub struct LexedSource {
+    source: String,
+    tokens: Vec<SpanToken>,
+}
+
+impl LexedSource {
+    pub fn new(source: String) -> Self {
+        let tokens = lex_tokens(&source);
+        Self { source, tokens }
+    }
+}
+
+fn build_line_starts(source: &str) -> Vec<usize> {
+    let bytes = source.as_bytes();
+    let mut starts = vec![if bytes.starts_with(b"\xEF\xBB\xBF") {
+        3
+    } else {
+        0
+    }];
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            starts.push(i + 1);
+        }
+    }
+    starts
+}
+
+fn loc_to_byte(line_starts: &[usize], len: usize, loc: dm::Location) -> usize {
+    let line_idx = (loc.line as usize).saturating_sub(1);
+    let col_idx = (loc.column as usize).saturating_sub(1);
+    line_starts
+        .get(line_idx)
+        .map(|&ls| ls.saturating_add(col_idx).min(len))
+        .unwrap_or(len)
+}
+
+/// Tokenize raw (unpreprocessed) DM source using `dreammaker::lexer::Lexer`,
+/// preserving exact byte spans and 1-based line ranges.
+pub fn lex_tokens(source: &str) -> Vec<SpanToken> {
+    if source.is_empty() {
+        return Vec::new();
+    }
+    let line_starts = build_line_starts(source);
+    let len = source.len();
+    let mut ctx = dm::Context::default();
+    ctx.set_print_severity(None);
+
+    let lexer = dm::lexer::Lexer::new(&ctx, dm::FileId::UNKNOWN, source.as_bytes());
+    let mut out = Vec::new();
+    for lt in lexer {
+        if matches!(lt.token, Token::DocComment(_)) {
+            continue;
+        }
+        let start_byte = loc_to_byte(&line_starts, len, lt.start);
+        if start_byte >= len {
+            // Skip synthetic trailing newline emitted by dreammaker::Lexer at EOF.
+            continue;
+        }
+        let end_byte = loc_to_byte(&line_starts, len, lt.end).max(start_byte);
+        let start_line = (lt.start.line as usize).max(1);
+        let end_line = if matches!(lt.token, Token!['\n']) {
+            start_line
+        } else {
+            (lt.end.line as usize).max(start_line)
+        };
+        out.push(SpanToken {
+            token: lt.token,
+            start_byte,
+            end_byte,
+            start_line,
+            end_line,
+        });
+    }
+    out
 }
 
 const DM_KEYWORDS: &[&str] = &[
@@ -31,88 +120,6 @@ pub fn is_dm_keyword(ident: &str) -> bool {
         .contains(ident)
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-enum StrKind {
-    Normal,
-    Single,
-    Multiline,
-    RawNormal,
-    RawMultiline,
-}
-
-impl StrKind {
-    fn is_multiline(self) -> bool {
-        matches!(self, StrKind::Multiline | StrKind::RawMultiline)
-    }
-
-    fn is_raw(self) -> bool {
-        matches!(self, StrKind::RawNormal | StrKind::RawMultiline)
-    }
-
-    fn supports_interp(self) -> bool {
-        matches!(self, StrKind::Normal | StrKind::Multiline)
-    }
-}
-
-/// Advance past a backslash escape sequence safely on UTF-8 char boundaries.
-#[inline]
-fn escape_step(code: &str, i: usize) -> usize {
-    if i + 1 >= code.len() {
-        1
-    } else if let Some(ch) = code[i + 1..].chars().next() {
-        1 + ch.len_utf8()
-    } else {
-        1
-    }
-}
-
-#[inline]
-fn try_open_string(bytes: &[u8], i: usize) -> Option<(StrKind, usize)> {
-    if i + 2 < bytes.len() && bytes[i] == b'@' && bytes[i + 1] == b'{' && bytes[i + 2] == b'"' {
-        return Some((StrKind::RawMultiline, 3));
-    }
-    if i + 1 < bytes.len() && bytes[i] == b'@' && bytes[i + 1] == b'"' {
-        return Some((StrKind::RawNormal, 2));
-    }
-    if i + 1 < bytes.len() && bytes[i] == b'{' && bytes[i + 1] == b'"' {
-        return Some((StrKind::Multiline, 2));
-    }
-    if bytes[i] == b'"' {
-        return Some((StrKind::Normal, 1));
-    }
-    if bytes[i] == b'\'' {
-        return Some((StrKind::Single, 1));
-    }
-    None
-}
-
-#[inline]
-fn try_close_string(kind: StrKind, bytes: &[u8], i: usize) -> Option<usize> {
-    match kind {
-        StrKind::Multiline | StrKind::RawMultiline => {
-            if i + 1 < bytes.len() && bytes[i] == b'"' && bytes[i + 1] == b'}' {
-                Some(2)
-            } else {
-                None
-            }
-        }
-        StrKind::Normal | StrKind::RawNormal => {
-            if bytes[i] == b'"' {
-                Some(1)
-            } else {
-                None
-            }
-        }
-        StrKind::Single => {
-            if bytes[i] == b'\'' {
-                Some(1)
-            } else {
-                None
-            }
-        }
-    }
-}
-
 #[inline]
 fn is_all_caps_macro(ident: &str) -> bool {
     let bytes = ident.as_bytes();
@@ -131,377 +138,252 @@ fn is_member_or_path_prefixed(bytes: &[u8], i: usize) -> bool {
     matches!(bytes[i - 1], b'.' | b':' | b'/')
 }
 
-pub fn indent_width(line: &str) -> usize {
-    let mut width = 0usize;
-    for b in line.bytes() {
-        match b {
-            b'\t' => width += 4,
-            b' ' => width += 1,
-            _ => break,
-        }
-    }
-    width
+#[inline]
+fn is_ws_token(tok: &Token) -> bool {
+    matches!(tok, Token![' '] | Token!['\t'] | Token!['\n'])
 }
 
-fn is_blank_or_comment_only(trimmed: &str, in_block_comment: &mut bool) -> bool {
-    let bytes = trimmed.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if *in_block_comment {
-            if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                *in_block_comment = false;
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        if bytes[i].is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            return true;
-        }
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            *in_block_comment = true;
-            i += 2;
-            continue;
-        }
-        return false;
+/// Determine 1-based inclusive end line of a DM proc starting at `start_line_1based`
+/// inside an already-lexed source file.
+pub fn find_proc_end_line_in_lex(lex: &LexedSource, start_line_1based: usize) -> usize {
+    if start_line_1based == 0 {
+        return 0;
     }
-    true
-}
-
-/// Update paren depth and multiline `{" ... "}` string / block comment state for one line,
-/// returning `(line_has_backslash_continuation)`.
-fn scan_line_state(
-    line: &str,
-    in_block_comment: &mut bool,
-    in_multiline_str: &mut Option<StrKind>,
-    paren_depth: &mut i32,
-) -> bool {
-    let bytes = line.as_bytes();
-    let mut i = 0usize;
-    let mut cur_str: Option<StrKind> = *in_multiline_str;
-    let mut interp_stack: Vec<(StrKind, usize)> = Vec::new();
-
-    while i < bytes.len() {
-        if *in_block_comment {
-            if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                *in_block_comment = false;
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-
-        if let Some(sk) = cur_str {
-            if !sk.is_raw() && bytes[i] == b'\\' {
-                i += escape_step(line, i);
-                continue;
-            }
-            if sk.supports_interp() && bytes[i] == b'[' {
-                interp_stack.push((sk, 0));
-                cur_str = None;
-                i += 1;
-                continue;
-            }
-            if let Some(len) = try_close_string(sk, bytes, i) {
-                cur_str = None;
-                i += len;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-
-        if !interp_stack.is_empty() {
-            if bytes[i] == b'[' {
-                interp_stack.last_mut().unwrap().1 += 1;
-                i += 1;
-                continue;
-            }
-            if bytes[i] == b']' {
-                if interp_stack.last().unwrap().1 == 0 {
-                    let (outer, _) = interp_stack.pop().unwrap();
-                    cur_str = Some(outer);
-                } else {
-                    interp_stack.last_mut().unwrap().1 -= 1;
-                }
-                i += 1;
-                continue;
-            }
-        }
-
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            break;
-        }
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            *in_block_comment = true;
-            i += 2;
-            continue;
-        }
-        if let Some((sk, len)) = try_open_string(bytes, i) {
-            cur_str = Some(sk);
-            i += len;
-            continue;
-        }
-        match bytes[i] {
-            b'(' | b'[' => *paren_depth += 1,
-            b')' | b']' => *paren_depth = (*paren_depth - 1).max(0),
-            _ => {}
-        }
-        i += 1;
-    }
-
-    *in_multiline_str = cur_str.filter(|sk| sk.is_multiline());
-    line.trim_end().ends_with('\\')
-}
-
-/// Determine 1-based inclusive end line of a DM proc starting at `start_line_1based`.
-pub fn find_proc_end_line<S: AsRef<str>>(lines: &[S], start_line_1based: usize) -> usize {
-    if lines.is_empty() || start_line_1based == 0 || start_line_1based > lines.len() {
+    let start_idx = lex.tokens.partition_point(|t| t.start_line < start_line_1based);
+    let tokens = &lex.tokens[start_idx..];
+    if tokens.is_empty() {
         return start_line_1based;
     }
-    let start_idx = start_line_1based - 1;
-    let header_indent = indent_width(lines[start_idx].as_ref());
-    let mut in_block_comment = false;
-    let mut in_multiline_str: Option<StrKind> = None;
+
+    let mut header_indent = 0usize;
+    let mut saw_header_code = false;
     let mut paren_depth = 0i32;
+    let mut last_code_line = start_line_1based;
+    let mut at_line_head = true;
+    let mut line_indent = 0usize;
 
-    let mut continued = scan_line_state(
-        lines[start_idx].as_ref(),
-        &mut in_block_comment,
-        &mut in_multiline_str,
-        &mut paren_depth,
-    );
-
-    let mut last_code_idx = start_idx;
-    let mut idx = start_idx + 1;
-    while idx < lines.len() {
-        let line = lines[idx].as_ref();
-        let trimmed = line.trim();
-
-        if in_multiline_str.is_some() {
-            last_code_idx = idx;
-            continued = scan_line_state(
-                line,
-                &mut in_block_comment,
-                &mut in_multiline_str,
-                &mut paren_depth,
-            );
-            idx += 1;
-            continue;
-        }
-
-        let was_block_comment = in_block_comment;
-        let is_noncode = is_blank_or_comment_only(trimmed, &mut in_block_comment);
-        if is_noncode {
-            // Do not advance last_code_idx for trailing blanks/comments; wait to see if body continues.
-            continued = !was_block_comment && trimmed.ends_with('\\');
-            idx += 1;
-            continue;
-        }
-
-        if continued || paren_depth > 0 {
-            last_code_idx = idx;
-            continued = scan_line_state(
-                line,
-                &mut in_block_comment,
-                &mut in_multiline_str,
-                &mut paren_depth,
-            );
-            idx += 1;
-            continue;
-        }
-
-        let ind = indent_width(line);
-        if trimmed.starts_with('#') && ind <= header_indent {
-            // Look ahead past consecutive preprocessor/comment/blank lines to see whether
-            // the body resumes deeper than header_indent.
-            let mut look = idx + 1;
-            let mut look_block = false;
-            let mut body_continues = false;
-            while look < lines.len() {
-                let lt = lines[look].as_ref().trim();
-                if is_blank_or_comment_only(lt, &mut look_block) || lt.starts_with('#') {
-                    look += 1;
-                    continue;
-                }
-                body_continues = indent_width(lines[look].as_ref()) > header_indent;
-                break;
-            }
-            if body_continues {
-                last_code_idx = idx;
-                continued = scan_line_state(
-                    line,
-                    &mut in_block_comment,
-                    &mut in_multiline_str,
-                    &mut paren_depth,
-                );
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let st = &tokens[idx];
+        match &st.token {
+            Token!['\t'] if at_line_head => {
+                line_indent += 4;
                 idx += 1;
                 continue;
             }
-            break;
+            Token![' '] if at_line_head => {
+                line_indent += 1;
+                idx += 1;
+                continue;
+            }
+            Token!['\n'] => {
+                if !saw_header_code && st.start_line == start_line_1based {
+                    header_indent = line_indent;
+                    saw_header_code = true;
+                }
+                at_line_head = true;
+                line_indent = 0;
+                idx += 1;
+                continue;
+            }
+            _ => {}
         }
 
-        if ind <= header_indent {
-            break;
+        if st.start_line == start_line_1based && !saw_header_code {
+            header_indent = line_indent;
+            saw_header_code = true;
         }
 
-        last_code_idx = idx;
-        continued = scan_line_state(
-            line,
-            &mut in_block_comment,
-            &mut in_multiline_str,
-            &mut paren_depth,
-        );
+        if at_line_head && st.start_line > start_line_1based && paren_depth == 0 {
+            if matches!(st.token, Token![#]) && line_indent <= header_indent {
+                // Look ahead past consecutive preprocessor directive lines to see
+                // whether the proc body resumes deeper than `header_indent`.
+                let mut look = idx;
+                let mut body_continues = false;
+                while look < tokens.len() {
+                    // Advance to end of current directive line.
+                    while look < tokens.len() && !matches!(tokens[look].token, Token!['\n']) {
+                        look += 1;
+                    }
+                    // Skip newline(s) and leading whitespace of the next non-empty line.
+                    let mut next_indent = 0usize;
+                    while look < tokens.len() {
+                        match tokens[look].token {
+                            Token!['\n'] => {
+                                next_indent = 0;
+                                look += 1;
+                            }
+                            Token!['\t'] => {
+                                next_indent += 4;
+                                look += 1;
+                            }
+                            Token![' '] => {
+                                next_indent += 1;
+                                look += 1;
+                            }
+                            _ => break,
+                        }
+                    }
+                    if look >= tokens.len() {
+                        break;
+                    }
+                    if matches!(tokens[look].token, Token![#]) {
+                        continue;
+                    }
+                    body_continues = next_indent > header_indent;
+                    break;
+                }
+                if !body_continues {
+                    break;
+                }
+            } else if line_indent <= header_indent {
+                break;
+            }
+        }
+
+        at_line_head = false;
+        match st.token {
+            Token!['('] | Token!['['] | Token::Punct(Punctuation::SafeLBracket) => {
+                paren_depth += 1;
+            }
+            Token![')'] | Token![']'] => {
+                paren_depth = (paren_depth - 1).max(0);
+            }
+            _ => {}
+        }
+        last_code_line = last_code_line.max(st.end_line);
         idx += 1;
     }
 
-    last_code_idx + 1
+    last_code_line
 }
 
-/// Strip `//` and `/* ... */` comments from a code slice while preserving strings and interpolations.
-pub fn strip_comments(code: &str) -> String {
-    let bytes = code.as_bytes();
-    let mut out = String::with_capacity(code.len());
+/// Append an inter-token gap to `out`, stripping `//` line comments and nested `/* ... */`
+/// block comments while tracking per-line state so comment-only lines are dropped cleanly.
+fn append_gap_without_comments(
+    gap: &str,
+    out: &mut String,
+    line_out_start: &mut usize,
+    line_had_code: &mut bool,
+    line_had_comment: &mut bool,
+) {
+    let bytes = gap.as_bytes();
     let mut i = 0usize;
-    let mut in_block = false;
-    let mut cur_str: Option<StrKind> = None;
-    let mut interp_stack: Vec<(StrKind, usize)> = Vec::new();
-    let mut line_had_code = false;
-    let mut line_was_blank = true;
-    let mut line_out_start = 0usize;
+    let mut block_depth = 0usize;
 
     while i < bytes.len() {
-        if in_block {
-            if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                in_block = false;
-                line_was_blank = false;
+        if block_depth > 0 {
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                block_depth += 1;
                 i += 2;
-            } else {
-                if bytes[i] == b'\n' {
-                    if !line_had_code {
-                        out.truncate(line_out_start);
-                    }
-                    if line_had_code || line_was_blank {
-                        out.push('\n');
-                    }
-                    line_out_start = out.len();
-                    line_had_code = false;
-                    line_was_blank = true;
-                }
-                i += 1;
-            }
-            continue;
-        }
-
-        if let Some(sk) = cur_str {
-            line_had_code = true;
-            line_was_blank = false;
-            if !sk.is_raw() && bytes[i] == b'\\' {
-                let step = escape_step(code, i);
-                out.push_str(&code[i..i + step]);
-                i += step;
-                continue;
-            }
-            if sk.supports_interp() && bytes[i] == b'[' {
-                interp_stack.push((sk, 0));
-                cur_str = None;
-                out.push('[');
-                i += 1;
-                continue;
-            }
-            if let Some(len) = try_close_string(sk, bytes, i) {
-                cur_str = None;
-                out.push_str(&code[i..i + len]);
-                i += len;
-                continue;
-            }
-            if bytes[i] == b'\n' {
-                out.push('\n');
-                line_out_start = out.len();
-                line_had_code = false;
-                line_was_blank = true;
-                i += 1;
-                continue;
-            }
-            let ch = code[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-            continue;
-        }
-
-        if !interp_stack.is_empty() {
-            if bytes[i] == b'[' {
-                interp_stack.last_mut().unwrap().1 += 1;
-                line_had_code = true;
-                line_was_blank = false;
-                out.push('[');
-                i += 1;
-                continue;
-            }
-            if bytes[i] == b']' {
-                line_had_code = true;
-                line_was_blank = false;
-                if interp_stack.last().unwrap().1 == 0 {
-                    let (outer, _) = interp_stack.pop().unwrap();
-                    cur_str = Some(outer);
+            } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                block_depth -= 1;
+                i += 2;
+            } else if bytes[i] == b'\n' {
+                if !*line_had_code && *line_had_comment {
+                    out.truncate(*line_out_start);
                 } else {
-                    interp_stack.last_mut().unwrap().1 -= 1;
+                    out.push('\n');
                 }
-                out.push(']');
+                *line_out_start = out.len();
+                *line_had_code = false;
+                *line_had_comment = true;
                 i += 1;
-                continue;
+            } else {
+                i += 1;
             }
+            continue;
         }
 
         if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            line_was_blank = false;
+            *line_had_comment = true;
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
             }
             continue;
         }
         if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            line_was_blank = false;
-            in_block = true;
+            *line_had_comment = true;
+            block_depth = 1;
             i += 2;
             continue;
         }
-        if let Some((sk, len)) = try_open_string(bytes, i) {
-            line_had_code = true;
-            line_was_blank = false;
-            cur_str = Some(sk);
-            out.push_str(&code[i..i + len]);
-            i += len;
-            continue;
-        }
-
         if bytes[i] == b'\n' {
-            if !line_had_code {
-                out.truncate(line_out_start);
-            }
-            if line_had_code || line_was_blank {
+            if !*line_had_code && *line_had_comment {
+                out.truncate(*line_out_start);
+            } else {
                 out.push('\n');
             }
-            line_out_start = out.len();
-            line_had_code = false;
-            line_was_blank = true;
+            *line_out_start = out.len();
+            *line_had_code = false;
+            *line_had_comment = false;
             i += 1;
             continue;
         }
-
         if !bytes[i].is_ascii_whitespace() {
-            line_had_code = true;
-            line_was_blank = false;
+            *line_had_code = true;
         }
-        let ch = code[i..].chars().next().unwrap();
+        let ch = gap[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
+    }
+}
+
+/// Strip `//` and `/* ... */` (including nested and doc) comments from a code slice
+/// while preserving all DM string forms and interpolations.
+pub fn strip_comments(code: &str) -> String {
+    let tokens = lex_tokens(code);
+    let mut out = String::with_capacity(code.len());
+    let mut prev_end = 0usize;
+    let mut line_out_start = 0usize;
+    let mut line_had_code = false;
+    let mut line_had_comment = false;
+
+    for st in &tokens {
+        if st.start_byte > prev_end {
+            append_gap_without_comments(
+                &code[prev_end..st.start_byte],
+                &mut out,
+                &mut line_out_start,
+                &mut line_had_code,
+                &mut line_had_comment,
+            );
+        }
+        let text = &code[st.start_byte..st.end_byte];
+        match &st.token {
+            Token!['\n'] => {
+                if !line_had_code && line_had_comment {
+                    out.truncate(line_out_start);
+                } else {
+                    out.push('\n');
+                }
+                line_out_start = out.len();
+                line_had_code = false;
+                line_had_comment = false;
+            }
+            Token![' '] | Token!['\t'] => {
+                out.push_str(text);
+            }
+            _ => {
+                out.push_str(text);
+                line_had_code = true;
+                if text.contains('\n') {
+                    line_out_start = out.len();
+                    line_had_comment = false;
+                }
+            }
+        }
+        prev_end = st.end_byte;
+    }
+
+    if prev_end < code.len() {
+        append_gap_without_comments(
+            &code[prev_end..],
+            &mut out,
+            &mut line_out_start,
+            &mut line_had_code,
+            &mut line_had_comment,
+        );
     }
 
     // Remove lines that became whitespace-only after comment removal, and collapse blank lines.
@@ -526,66 +408,25 @@ pub fn strip_comments(code: &str) -> String {
 }
 
 fn split_top_level_args(inner: &str) -> Vec<&str> {
-    let bytes = inner.as_bytes();
+    let tokens = lex_tokens(inner);
     let mut args = Vec::new();
     let mut start = 0usize;
-    let mut i = 0usize;
     let mut depth = 0i32;
-    let mut cur_str: Option<StrKind> = None;
-    let mut interp_stack: Vec<(StrKind, usize)> = Vec::new();
 
-    while i < bytes.len() {
-        if let Some(sk) = cur_str {
-            if !sk.is_raw() && bytes[i] == b'\\' {
-                i += escape_step(inner, i);
-                continue;
+    for st in &tokens {
+        match st.token {
+            Token!['('] | Token!['['] | Token!['{'] | Token::Punct(Punctuation::SafeLBracket) => {
+                depth += 1;
             }
-            if sk.supports_interp() && bytes[i] == b'[' {
-                interp_stack.push((sk, 0));
-                cur_str = None;
-                i += 1;
-                continue;
+            Token![')'] | Token![']'] | Token!['}'] => {
+                depth = (depth - 1).max(0);
             }
-            if let Some(len) = try_close_string(sk, bytes, i) {
-                cur_str = None;
-                i += len;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        if !interp_stack.is_empty() {
-            if bytes[i] == b'[' {
-                interp_stack.last_mut().unwrap().1 += 1;
-                i += 1;
-                continue;
-            }
-            if bytes[i] == b']' {
-                if interp_stack.last().unwrap().1 == 0 {
-                    let (outer, _) = interp_stack.pop().unwrap();
-                    cur_str = Some(outer);
-                } else {
-                    interp_stack.last_mut().unwrap().1 -= 1;
-                }
-                i += 1;
-                continue;
-            }
-        }
-        if let Some((sk, len)) = try_open_string(bytes, i) {
-            cur_str = Some(sk);
-            i += len;
-            continue;
-        }
-        match bytes[i] {
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => depth = (depth - 1).max(0),
-            b',' if depth == 0 && interp_stack.is_empty() => {
-                args.push(inner[start..i].trim());
-                start = i + 1;
+            Token![,] if depth == 0 => {
+                args.push(inner[start..st.start_byte].trim());
+                start = st.end_byte;
             }
             _ => {}
         }
-        i += 1;
     }
     let tail = inner[start..].trim();
     if !tail.is_empty() || !args.is_empty() {
@@ -594,65 +435,21 @@ fn split_top_level_args(inner: &str) -> Vec<&str> {
     args
 }
 
-/// Find the byte index immediately past the `)` matching `code[open_paren] == '('`.
-fn find_matching_paren(code: &str, open_paren: usize) -> Option<usize> {
-    let bytes = code.as_bytes();
-    let mut k = open_paren + 1;
+fn find_matching_paren_tok(tokens: &[SpanToken], open_idx: usize) -> Option<usize> {
     let mut depth = 1i32;
-    let mut cur_str: Option<StrKind> = None;
-    let mut interp_stack: Vec<(StrKind, usize)> = Vec::new();
-
-    while k < bytes.len() && depth > 0 {
-        if let Some(sk) = cur_str {
-            if !sk.is_raw() && bytes[k] == b'\\' {
-                k += escape_step(code, k);
-                continue;
-            }
-            if sk.supports_interp() && bytes[k] == b'[' {
-                interp_stack.push((sk, 0));
-                cur_str = None;
-                k += 1;
-                continue;
-            }
-            if let Some(len) = try_close_string(sk, bytes, k) {
-                cur_str = None;
-                k += len;
-                continue;
-            }
-            k += 1;
-            continue;
-        }
-        if !interp_stack.is_empty() {
-            if bytes[k] == b'[' {
-                interp_stack.last_mut().unwrap().1 += 1;
-                k += 1;
-                continue;
-            }
-            if bytes[k] == b']' {
-                if interp_stack.last().unwrap().1 == 0 {
-                    let (outer, _) = interp_stack.pop().unwrap();
-                    cur_str = Some(outer);
-                } else {
-                    interp_stack.last_mut().unwrap().1 -= 1;
-                }
-                k += 1;
-                continue;
-            }
-        }
-        if let Some((sk, len)) = try_open_string(bytes, k) {
-            cur_str = Some(sk);
-            k += len;
-            continue;
-        }
-        match bytes[k] {
-            b'(' => depth += 1,
-            b')' => depth -= 1,
+    let mut k = open_idx + 1;
+    while k < tokens.len() && depth > 0 {
+        match tokens[k].token {
+            Token!['('] => depth += 1,
+            Token![')'] => depth -= 1,
             _ => {}
+        }
+        if depth == 0 {
+            return Some(k);
         }
         k += 1;
     }
-
-    if depth == 0 { Some(k) } else { None }
+    None
 }
 
 /// Fold macro invocations such as `LANG("datum.abc123", null)` -> `LANG(...)`,
@@ -667,110 +464,50 @@ pub fn fold_macro_calls(code: &str, fold_macros: &[String]) -> String {
 }
 
 fn fold_macro_calls_with_set(code: &str, targets: &HashSet<&str>) -> String {
-    let bytes = code.as_bytes();
+    let tokens = lex_tokens(code);
     let mut out = String::with_capacity(code.len());
-    let mut i = 0usize;
-    let mut cur_str: Option<StrKind> = None;
-    let mut interp_stack: Vec<(StrKind, usize)> = Vec::new();
+    let mut cursor = 0usize;
+    let mut idx = 0usize;
 
-    while i < bytes.len() {
-        if let Some(sk) = cur_str {
-            if !sk.is_raw() && bytes[i] == b'\\' {
-                let step = escape_step(code, i);
-                out.push_str(&code[i..i + step]);
-                i += step;
-                continue;
-            }
-            if sk.supports_interp() && bytes[i] == b'[' {
-                interp_stack.push((sk, 0));
-                cur_str = None;
-                out.push('[');
-                i += 1;
-                continue;
-            }
-            if let Some(len) = try_close_string(sk, bytes, i) {
-                cur_str = None;
-                out.push_str(&code[i..i + len]);
-                i += len;
-                continue;
-            }
-            let ch = code[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-            continue;
-        }
-        if !interp_stack.is_empty() {
-            if bytes[i] == b'[' {
-                interp_stack.last_mut().unwrap().1 += 1;
-                out.push('[');
-                i += 1;
-                continue;
-            }
-            if bytes[i] == b']' {
-                if interp_stack.last().unwrap().1 == 0 {
-                    let (outer, _) = interp_stack.pop().unwrap();
-                    cur_str = Some(outer);
-                } else {
-                    interp_stack.last_mut().unwrap().1 -= 1;
-                }
-                out.push(']');
-                i += 1;
-                continue;
-            }
-        }
-        if let Some((sk, len)) = try_open_string(bytes, i) {
-            cur_str = Some(sk);
-            out.push_str(&code[i..i + len]);
-            i += len;
-            continue;
-        }
-
-        if (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_')
-            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+    while idx < tokens.len() {
+        let st = &tokens[idx];
+        if let Token::Ident(name, _) = &st.token
+            && targets.contains(name.as_str())
+            && let Some(open_tok) = tokens.get(idx + 1)
+            && matches!(open_tok.token, Token!['('])
+            && open_tok.start_byte == st.end_byte
+            && let Some(close_idx) = find_matching_paren_tok(&tokens, idx + 1)
         {
-            let mut j = i + 1;
-            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
-                j += 1;
-            }
-            let ident = &code[i..j];
-            if targets.contains(ident)
-                && j < bytes.len()
-                && bytes[j] == b'('
-                && let Some(k) = find_matching_paren(code, j)
-            {
-                let inner = &code[j + 1..k - 1];
-                let args = split_top_level_args(inner);
-                if args.len() >= 2 && args[0].starts_with('"') {
-                    if args[1] == "null" && args.len() == 2 {
-                        out.push_str(ident);
-                        out.push_str("(...)");
-                    } else {
-                        out.push_str(ident);
-                        out.push('(');
-                        let folded_tail: Vec<String> = args[1..]
-                            .iter()
-                            .map(|a| fold_macro_calls_with_set(a, targets))
-                            .collect();
-                        out.push_str(&folded_tail.join(", "));
-                        out.push(')');
-                    }
-                } else {
-                    out.push_str(ident);
+            let close_tok = &tokens[close_idx];
+            out.push_str(&code[cursor..st.start_byte]);
+            let inner = &code[open_tok.end_byte..close_tok.start_byte];
+            let args = split_top_level_args(inner);
+            if args.len() >= 2 && args[0].starts_with('"') {
+                if args[1] == "null" && args.len() == 2 {
+                    out.push_str(name.as_str());
                     out.push_str("(...)");
+                } else {
+                    out.push_str(name.as_str());
+                    out.push('(');
+                    let folded_tail: Vec<String> = args[1..]
+                        .iter()
+                        .map(|a| fold_macro_calls_with_set(a, targets))
+                        .collect();
+                    out.push_str(&folded_tail.join(", "));
+                    out.push(')');
                 }
-                i = k;
-                continue;
+            } else {
+                out.push_str(name.as_str());
+                out.push_str("(...)");
             }
-            out.push_str(ident);
-            i = j;
+            cursor = close_tok.end_byte;
+            idx = close_idx + 1;
             continue;
         }
-
-        let ch = code[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
+        idx += 1;
     }
 
+    out.push_str(&code[cursor..]);
     out
 }
 
@@ -809,187 +546,135 @@ fn is_type_root(seg: &str) -> bool {
     )
 }
 
-/// Single-pass scan over a proc slice detecting `..()` parent calls and extracting
+/// Single-pass scan over a lexed proc slice detecting `..()` parent calls and extracting
 /// type-path, macro, and proc-call references.
-pub fn analyze_proc_slice<S: AsRef<str>>(
-    lines: &[S],
+pub fn analyze_proc_in_lex(
+    lex: &LexedSource,
     start_line_1based: usize,
     end_line_1based: usize,
     known_macros: &HashMap<String, bool>,
     known_procs: &HashSet<String>,
 ) -> (bool, Vec<ExtractedRef>) {
-    if lines.is_empty() || start_line_1based == 0 || start_line_1based > lines.len() {
+    if start_line_1based == 0 || end_line_1based < start_line_1based {
         return (false, Vec::new());
     }
-    let s = start_line_1based - 1;
-    let e = end_line_1based.min(lines.len());
+    let start_idx = lex.tokens.partition_point(|t| t.start_line < start_line_1based);
+    let end_idx = lex.tokens.partition_point(|t| t.start_line <= end_line_1based);
+    let tokens = &lex.tokens[start_idx..end_idx];
+    if tokens.is_empty() {
+        return (false, Vec::new());
+    }
 
+    let bytes = lex.source.as_bytes();
     let mut has_parent_call = false;
     let mut out = Vec::new();
     let mut seen: HashSet<(String, &'static str, usize)> = HashSet::new();
-    let mut in_block_comment = false;
-    let mut in_multi: Option<StrKind> = None;
 
-    for (offset, line_item) in lines[s..e].iter().enumerate() {
-        let line = line_item.as_ref();
-        let line_no = start_line_1based + offset;
-        let bytes = line.as_bytes();
-        let mut i = if offset == 0 {
-            // Skip the proc definition header before its opening '(' so the header path
-            // and proc name are not mistaken for refs, while scanning default arguments.
-            match bytes.iter().position(|&b| b == b'(') {
-                Some(pos) => pos,
-                None => continue,
-            }
-        } else {
-            0
-        };
-        let mut cur_str: Option<StrKind> = in_multi;
-        let mut interp_stack: Vec<(StrKind, usize)> = Vec::new();
+    // Skip the proc definition header before its opening '(' on `start_line_1based`
+    // so the header path and proc name are not mistaken for refs, while scanning default args.
+    let mut idx = 0usize;
+    let mut found_header_lparen = false;
+    while idx < tokens.len() && tokens[idx].start_line == start_line_1based {
+        if matches!(tokens[idx].token, Token!['(']) {
+            found_header_lparen = true;
+            break;
+        }
+        idx += 1;
+    }
+    if !found_header_lparen {
+        // No '(' on the header line; start scanning on subsequent lines.
+    }
 
-        while i < bytes.len() {
-            if in_block_comment {
-                if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                    in_block_comment = false;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-                continue;
-            }
-            if let Some(sk) = cur_str {
-                if !sk.is_raw() && bytes[i] == b'\\' {
-                    i += escape_step(line, i);
-                    continue;
-                }
-                if sk.supports_interp() && bytes[i] == b'[' {
-                    interp_stack.push((sk, 0));
-                    cur_str = None;
-                    i += 1;
-                    continue;
-                }
-                if let Some(len) = try_close_string(sk, bytes, i) {
-                    cur_str = None;
-                    i += len;
-                } else {
-                    i += 1;
-                }
-                continue;
-            }
-            if !interp_stack.is_empty() {
-                if bytes[i] == b'[' {
-                    interp_stack.last_mut().unwrap().1 += 1;
-                    i += 1;
-                    continue;
-                }
-                if bytes[i] == b']' {
-                    if interp_stack.last().unwrap().1 == 0 {
-                        let (outer, _) = interp_stack.pop().unwrap();
-                        cur_str = Some(outer);
-                    } else {
-                        interp_stack.last_mut().unwrap().1 -= 1;
-                    }
-                    i += 1;
-                    continue;
-                }
-            }
-            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-                break;
-            }
-            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                in_block_comment = true;
-                i += 2;
-                continue;
-            }
-            if let Some((sk, len)) = try_open_string(bytes, i) {
-                cur_str = Some(sk);
-                i += len;
-                continue;
-            }
-
-            // Parent call `..(`
-            if i + 2 < bytes.len()
-                && bytes[i] == b'.'
-                && bytes[i + 1] == b'.'
-                && bytes[i + 2] == b'('
-                && (i == 0 || bytes[i - 1] != b'.')
-            {
-                has_parent_call = true;
-                i += 3;
-                continue;
-            }
-
-            // Type path literal: /datum/... or root type /mob, /obj, /turf, ...
-            if bytes[i] == b'/'
-                && (i == 0
-                    || !(bytes[i - 1].is_ascii_alphanumeric()
-                        || bytes[i - 1] == b'_'
-                        || bytes[i - 1] == b')'
-                        || bytes[i - 1] == b']'))
-            {
-                let mut j = i + 1;
-                while j < bytes.len()
-                    && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] == b'/')
+    while idx < tokens.len() {
+        let st = &tokens[idx];
+        match &st.token {
+            Token![..] => {
+                if let Some(next) = tokens.get(idx + 1)
+                    && matches!(next.token, Token!['('])
+                    && next.start_byte == st.end_byte
                 {
-                    j += 1;
-                }
-                let raw_path = line[i..j].trim_end_matches('/');
-                if let Some(first_seg) = raw_path.strip_prefix('/').and_then(|r| r.split('/').next())
-                    && is_type_root(first_seg)
-                    && raw_path.matches('/').count() >= 1
-                {
-                    let sym = raw_path.to_owned();
-                    if seen.insert((sym.clone(), "type", line_no)) {
-                        out.push(ExtractedRef {
-                            symbol: sym,
-                            kind: "type",
-                            line: line_no,
-                        });
-                    }
-                    i = j;
+                    has_parent_call = true;
+                    idx += 2;
                     continue;
                 }
             }
-
-            // Identifier: macro or proc call
-            if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
-                let mut j = i + 1;
-                while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
-                    j += 1;
+            Token![/] => {
+                let prev_ok = st.start_byte == 0
+                    || !(bytes[st.start_byte - 1].is_ascii_alphanumeric()
+                        || bytes[st.start_byte - 1] == b'_'
+                        || bytes[st.start_byte - 1] == b')'
+                        || bytes[st.start_byte - 1] == b']');
+                if prev_ok {
+                    let path_start = st.start_byte;
+                    let mut path_end = st.end_byte;
+                    let mut j = idx + 1;
+                    while let Some(nt) = tokens.get(j) {
+                        if nt.start_byte != path_end {
+                            break;
+                        }
+                        if matches!(
+                            nt.token,
+                            Token![/] | Token::Ident(..) | Token![in]
+                        ) {
+                            path_end = nt.end_byte;
+                            j += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let raw_path = lex.source[path_start..path_end].trim_end_matches('/');
+                    if let Some(first_seg) =
+                        raw_path.strip_prefix('/').and_then(|r| r.split('/').next())
+                        && is_type_root(first_seg)
+                        && raw_path.matches('/').count() >= 1
+                    {
+                        let sym = raw_path.to_owned();
+                        if seen.insert((sym.clone(), "type", st.start_line)) {
+                            out.push(ExtractedRef {
+                                symbol: sym,
+                                kind: "type",
+                                line: st.start_line,
+                            });
+                        }
+                        idx = j;
+                        continue;
+                    }
                 }
-                let ident = &line[i..j];
-                let followed_by_paren = j < bytes.len() && bytes[j] == b'(';
-                let prefixed = is_member_or_path_prefixed(bytes, i);
+            }
+            Token::Ident(ident, _) => {
+                let ident_str = ident.as_str();
+                let followed_by_paren = bytes.get(st.end_byte) == Some(&b'(');
+                let prefixed = is_member_or_path_prefixed(bytes, st.start_byte);
                 let matched_macro = !prefixed
                     && known_macros
-                        .get(ident)
+                        .get(ident_str)
                         .is_some_and(|&is_fn| is_fn == followed_by_paren);
                 if matched_macro {
-                    let sym = ident.to_owned();
-                    if seen.insert((sym.clone(), "macro", line_no)) {
+                    let sym = ident_str.to_owned();
+                    if seen.insert((sym.clone(), "macro", st.start_line)) {
                         out.push(ExtractedRef {
                             symbol: sym,
                             kind: "macro",
-                            line: line_no,
+                            line: st.start_line,
                         });
                     }
-                } else if followed_by_paren && !is_dm_keyword(ident) && known_procs.contains(ident) {
-                    let sym = ident.to_owned();
-                    if seen.insert((sym.clone(), "proc", line_no)) {
+                } else if followed_by_paren
+                    && !is_dm_keyword(ident_str)
+                    && known_procs.contains(ident_str)
+                {
+                    let sym = ident_str.to_owned();
+                    if seen.insert((sym.clone(), "proc", st.start_line)) {
                         out.push(ExtractedRef {
                             symbol: sym,
                             kind: "proc",
-                            line: line_no,
+                            line: st.start_line,
                         });
                     }
                 }
-                i = j;
-                continue;
             }
-
-            i += 1;
+            _ => {}
         }
-        in_multi = cur_str.filter(|sk| sk.is_multiline());
+        idx += 1;
     }
 
     (has_parent_call, out)
@@ -1003,8 +688,8 @@ pub fn extract_expr_refs(
 ) -> Vec<ExtractedRef> {
     let empty_procs = HashSet::new();
     let synthetic = format!("({expr})");
-    let lines = [synthetic.as_str()];
-    let (_, mut refs) = analyze_proc_slice(&lines, 1, 1, known_macros, &empty_procs);
+    let lex = LexedSource::new(synthetic);
+    let (_, mut refs) = analyze_proc_in_lex(&lex, 1, 1, known_macros, &empty_procs);
     for r in &mut refs {
         r.line = line_no;
     }
@@ -1014,102 +699,114 @@ pub fn extract_expr_refs(
 /// Extract candidate macro identifiers from a code slice, skipping comments and string literals
 /// (while descending into `[...]` string interpolations). Returns deduplicated `(ident, followed_by_paren)`.
 pub fn extract_candidate_macro_idents(code: &str) -> Vec<(String, bool)> {
+    let tokens = lex_tokens(code);
     let bytes = code.as_bytes();
-    let mut i = 0usize;
-    let mut in_block_comment = false;
-    let mut cur_str: Option<StrKind> = None;
-    let mut interp_stack: Vec<(StrKind, usize)> = Vec::new();
     let mut found = Vec::new();
     let mut seen = HashSet::new();
 
-    while i < bytes.len() {
-        if in_block_comment {
-            if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                in_block_comment = false;
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        if let Some(sk) = cur_str {
-            if !sk.is_raw() && bytes[i] == b'\\' {
-                i += escape_step(code, i);
-                continue;
-            }
-            if sk.supports_interp() && bytes[i] == b'[' {
-                interp_stack.push((sk, 0));
-                cur_str = None;
-                i += 1;
-                continue;
-            }
-            if let Some(len) = try_close_string(sk, bytes, i) {
-                cur_str = None;
-                i += len;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        if !interp_stack.is_empty() {
-            if bytes[i] == b'[' {
-                interp_stack.last_mut().unwrap().1 += 1;
-                i += 1;
-                continue;
-            }
-            if bytes[i] == b']' {
-                if interp_stack.last().unwrap().1 == 0 {
-                    let (outer, _) = interp_stack.pop().unwrap();
-                    cur_str = Some(outer);
-                } else {
-                    interp_stack.last_mut().unwrap().1 -= 1;
-                }
-                i += 1;
-                continue;
-            }
-        }
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            in_block_comment = true;
-            i += 2;
-            continue;
-        }
-        if let Some((sk, len)) = try_open_string(bytes, i) {
-            cur_str = Some(sk);
-            i += len;
-            continue;
-        }
-
-        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
-            let mut j = i + 1;
-            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
-                j += 1;
-            }
-            let ident = &code[i..j];
-            let followed_by_paren = j < bytes.len() && bytes[j] == b'(';
-            if !is_member_or_path_prefixed(bytes, i)
-                && ident.len() >= 2
-                && (is_all_caps_macro(ident)
-                    || (!is_dm_keyword(ident)
-                        && (followed_by_paren || ident.contains('_'))))
+    for st in &tokens {
+        if let Token::Ident(ident, _) = &st.token {
+            let ident_str = ident.as_str();
+            let followed_by_paren = bytes.get(st.end_byte) == Some(&b'(');
+            if !is_member_or_path_prefixed(bytes, st.start_byte)
+                && ident_str.len() >= 2
+                && (is_all_caps_macro(ident_str)
+                    || (!is_dm_keyword(ident_str)
+                        && (followed_by_paren || ident_str.contains('_'))))
             {
-                let key = (ident.to_owned(), followed_by_paren);
+                let key = (ident_str.to_owned(), followed_by_paren);
                 if seen.insert(key.clone()) {
                     found.push(key);
                 }
             }
-            i = j;
-            continue;
         }
-        i += 1;
     }
 
     found
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
+}
+
+/// Extract a compact single-line raw initializer expression for a var assignment
+/// starting at `line_1based` inside an already-lexed source file.
+pub fn extract_var_raw_expr_in_lex(lex: &LexedSource, line_1based: usize) -> Option<String> {
+    if line_1based == 0 {
+        return None;
+    }
+    let start_idx = lex.tokens.partition_point(|t| t.start_line < line_1based);
+    let tokens = &lex.tokens[start_idx..];
+
+    let mut eq_idx = None;
+    for (i, st) in tokens.iter().enumerate() {
+        if st.start_line > line_1based {
+            break;
+        }
+        if matches!(st.token, Token![=]) {
+            eq_idx = Some(i);
+            break;
+        }
+    }
+    let eq_idx = eq_idx?;
+    let expr_start = tokens[eq_idx].end_byte;
+    let mut expr_end = expr_start;
+    let mut paren_depth = 0i32;
+
+    for st in &tokens[eq_idx + 1..] {
+        if st.start_line >= line_1based + 20 {
+            break;
+        }
+        match st.token {
+            Token!['\n'] if paren_depth == 0 => break,
+            Token!['('] | Token!['['] | Token::Punct(Punctuation::SafeLBracket) => {
+                paren_depth += 1;
+            }
+            Token![')'] | Token![']'] => {
+                paren_depth = (paren_depth - 1).max(0);
+            }
+            _ => {}
+        }
+        if !is_ws_token(&st.token) {
+            expr_end = st.end_byte;
+        }
+    }
+
+    if expr_end <= expr_start {
+        return None;
+    }
+
+    let raw = strip_comments(&lex.source[expr_start..expr_end]);
+    let mut combined = String::new();
+    for line in raw.lines() {
+        let piece = line.trim().trim_end_matches('\\').trim();
+        if piece.is_empty() {
+            continue;
+        }
+        if !combined.is_empty()
+            && !combined.ends_with('(')
+            && !combined.ends_with('[')
+            && !piece.starts_with(')')
+            && !piece.starts_with(']')
+        {
+            combined.push(' ');
+        }
+        combined.push_str(piece);
+    }
+
+    let final_expr = combined.trim();
+    if final_expr.is_empty() {
+        None
+    } else {
+        Some(truncate_utf8(final_expr, 512))
+    }
 }
 
 #[cfg(test)]
@@ -1119,35 +816,39 @@ mod tests {
 
     #[test]
     fn find_proc_end_handles_nested_blocks_and_trailing_comments() {
-        let src = [
-            "/datum/reagent/proc/on_mob_life(mob/living/carbon/M)",
-            "\tif(M.stat == DEAD)",
-            "\t\treturn",
-            "\tM.adjustBruteLoss(-1)",
-            "",
-            "// Next proc doc comment",
-            "/datum/reagent/proc/other()",
-            "\treturn",
-        ];
-        assert_eq!(find_proc_end_line(&src, 1), 4);
+        let lex = LexedSource::new(indoc! {r#"
+            /datum/reagent/proc/on_mob_life(mob/living/carbon/M)
+                if(M.stat == DEAD)
+                    return
+                M.adjustBruteLoss(-1)
+
+            // Next proc doc comment
+            /datum/reagent/proc/other()
+                return
+        "#}
+        .to_owned());
+        assert_eq!(find_proc_end_line_in_lex(&lex, 1), 4);
     }
 
     #[test]
     fn find_proc_end_handles_multiline_params_strings_and_ifdef() {
-        let src = [
-            "/mob/proc/foo(",
-            "\t\ta,",
-            "\t\tb)",
-            "\tvar/msg = {\"hello",
-            "at column zero",
-            "\"}",
-            "#ifdef DEBUG",
-            "\tworld.log << msg",
-            "#endif",
-            "\treturn 1",
-            "/mob/proc/bar()",
-        ];
-        assert_eq!(find_proc_end_line(&src, 1), 10);
+        let lex = LexedSource::new(
+            indoc! {r#"
+                /mob/proc/foo(
+                        a,
+                        b)
+                    var/msg = {"hello
+                at column zero
+                    "}
+                #ifdef DEBUG
+                    world.log << msg
+                #endif
+                    return 1
+                /mob/proc/bar()
+            "#}
+            .to_owned(),
+        );
+        assert_eq!(find_proc_end_line_in_lex(&lex, 1), 10);
     }
 
     #[test]
@@ -1168,6 +869,57 @@ mod tests {
                     var/x = "// not a comment"
                     var/s = "[a ? "http://x" : "y"]"
                     return x"#}
+        );
+    }
+
+    #[test]
+    fn strip_comments_handles_nested_block_and_doc_comments() {
+        let code = indoc! {r#"
+            /// Doc comment
+            /datum/demo/proc/test()
+                /** Block doc comment */
+                var/x = 1 /* outer /* inner */ still comment */
+                return x
+        "#};
+        let stripped = strip_comments(code);
+        assert_eq!(
+            stripped,
+            indoc! {r#"
+                /datum/demo/proc/test()
+                    var/x = 1
+                    return x"#}
+        );
+    }
+
+    #[test]
+    fn raw_strings_do_not_leak_comments_parent_calls_or_macros() {
+        let code = indoc! {r#"
+            /datum/demo/proc/test()
+                var/a = @{"// not a comment
+            ..()
+            FAKE_RAW_MACRO
+            "}
+                var/b = @(END)// also not a comment FAKE_RAW_OTHER END
+                return REAL_MACRO
+        "#};
+        let stripped = strip_comments(code);
+        assert!(stripped.contains("// not a comment"));
+        assert!(stripped.contains("// also not a comment"));
+
+        let lex = LexedSource::new(code.to_owned());
+        let line_count = code.lines().count();
+        let macros: HashMap<String, bool> = [("FAKE_RAW_MACRO".to_owned(), false), ("REAL_MACRO".to_owned(), false)]
+            .into_iter()
+            .collect();
+        let procs: HashSet<String> = HashSet::new();
+        let (has_parent, refs) = analyze_proc_in_lex(&lex, 1, line_count, &macros, &procs);
+        assert!(!has_parent, "raw string ..() must not count as parent call");
+        assert!(refs.iter().any(|r| r.symbol == "REAL_MACRO"));
+        assert!(!refs.iter().any(|r| r.symbol == "FAKE_RAW_MACRO"));
+
+        assert_eq!(
+            extract_candidate_macro_idents(code),
+            vec![("REAL_MACRO".to_owned(), false)]
         );
     }
 
@@ -1221,12 +973,26 @@ mod tests {
     fn analyze_proc_slice_detects_parent_calls_only_in_code() {
         let empty_macros = HashMap::new();
         let empty_procs = HashSet::new();
-        let with_parent = ["/mob/Login()", "\t. = ..()", "\treturn"];
-        assert!(analyze_proc_slice(&with_parent, 1, 3, &empty_macros, &empty_procs).0);
+        let with_parent = LexedSource::new(
+            indoc! {r#"
+                /mob/Login()
+                    . = ..()
+                    return
+            "#}
+            .to_owned(),
+        );
+        assert!(analyze_proc_in_lex(&with_parent, 1, 3, &empty_macros, &empty_procs).0);
 
-        let only_comments_and_strings = ["/mob/Login()", "\t// ..()", "\tvar/s = \"..()\""];
+        let only_comments_and_strings = LexedSource::new(
+            indoc! {r#"
+                /mob/Login()
+                    // ..()
+                    var/s = "..()"
+            "#}
+            .to_owned(),
+        );
         assert!(
-            !analyze_proc_slice(
+            !analyze_proc_in_lex(
                 &only_comments_and_strings,
                 1,
                 3,
@@ -1239,17 +1005,20 @@ mod tests {
 
     #[test]
     fn analyze_proc_slice_extracts_macro_proc_and_type_refs() {
-        let lines = [
-            "/mob/living/carbon/human/proc/acid_act(acidpwr, acid_volume)",
-            "\tvar/acidity = acidpwr * min(acid_volume * ACID_SCALE, 0.1)",
-            "\tapply_damage(acidity)",
-            "\tvar/t = /datum/component/acid",
-        ];
+        let lex = LexedSource::new(
+            indoc! {r#"
+                /mob/living/carbon/human/proc/acid_act(acidpwr, acid_volume)
+                    var/acidity = acidpwr * min(acid_volume * ACID_SCALE, 0.1)
+                    apply_damage(acidity)
+                    var/t = /datum/component/acid
+            "#}
+            .to_owned(),
+        );
         let macros: HashMap<String, bool> = [("ACID_SCALE".to_owned(), false)].into_iter().collect();
         let procs: HashSet<String> = ["apply_damage".to_owned(), "acid_act".to_owned()]
             .into_iter()
             .collect();
-        let (_, refs) = analyze_proc_slice(&lines, 1, 4, &macros, &procs);
+        let (_, refs) = analyze_proc_in_lex(&lex, 1, 4, &macros, &procs);
         assert!(refs.contains(&ExtractedRef {
             symbol: "ACID_SCALE".to_owned(),
             kind: "macro",
@@ -1270,17 +1039,20 @@ mod tests {
 
     #[test]
     fn analyze_proc_slice_extracts_root_types_and_header_default_arg_calls() {
-        let lines = [
-            "/obj/item/proc/dump(atom/target = drop_location())",
-            "\tif(istype(target, /turf))",
-            "\t\treturn 1",
-        ];
+        let lex = LexedSource::new(
+            indoc! {r#"
+                /obj/item/proc/dump(atom/target = drop_location())
+                    if(istype(target, /turf))
+                        return 1
+            "#}
+            .to_owned(),
+        );
         let macros = HashMap::new();
         let procs: HashSet<String> = ["dump", "drop_location"]
             .into_iter()
             .map(str::to_owned)
             .collect();
-        let (_, refs) = analyze_proc_slice(&lines, 1, 3, &macros, &procs);
+        let (_, refs) = analyze_proc_in_lex(&lex, 1, 3, &macros, &procs);
         assert!(
             refs.contains(&ExtractedRef {
                 symbol: "drop_location".to_owned(),
