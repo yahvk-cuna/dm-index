@@ -16,6 +16,8 @@ cargo install --path /path/to/dm-index
 
 By default, `dm-index` stores its SQLite index under `<cache_dir>/dm-index/<repo>-<hash>.sqlite` (`$XDG_CACHE_HOME` or `$HOME/.cache` on Linux, `$HOME/Library/Caches` on macOS, `%LOCALAPPDATA%` on Windows) so multiple workspaces referencing the same repository automatically share one cache. You can override the defaults via `--root` / `DM_INDEX_ROOT` and `--db` / `DM_INDEX_DB`.
 
+> **Sandbox access:** When running in a sandboxed terminal (such as Antigravity), add `<cache_dir>/dm-index` to the sandbox's allowed read/write paths so index builds and auto-refreshes work without leaving the sandbox. If you prefer not to widen sandbox access, override `--db` / `DM_INDEX_DB` to a sandbox-writable path.
+
 ## Local Registration
 
 Add the parent `plugins/` directory to `~/.gemini/config/plugins.json`:

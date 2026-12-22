@@ -15,6 +15,8 @@ Token-efficient DreamMaker (`.dme` / `.dm`) codebase indexer and symbol slicer b
 
 By default, `--root` defaults to `.` (`DM_INDEX_ROOT`) and `--db` defaults to `<cache_dir>/dm-index/<repo>-<hash>.sqlite` (`DM_INDEX_DB`; uses the OS cache directory via `dirs::cache_dir()`: `$XDG_CACHE_HOME` / `$HOME/.cache` on Linux, `$HOME/Library/Caches` on macOS, `%LOCALAPPDATA%` on Windows), so multiple workspaces referencing the same canonical repository share one cache without polluting the working tree.
 
+> **Sandboxed agents:** When running `dm-index` inside a sandboxed terminal (e.g., Antigravity or other AI coding agents), add `<cache_dir>/dm-index` to the sandbox's allowed read/write paths so index builds and auto-refreshes succeed without escaping the sandbox. Alternatively, point `--db` / `DM_INDEX_DB` to a sandbox-writable path.
+
 ```bash
 # Build/refresh SQLite index (auto-runs on query commands when stale)
 dm-index --root /path/to/repo index
