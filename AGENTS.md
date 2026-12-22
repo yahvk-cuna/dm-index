@@ -20,17 +20,16 @@
 
 ## 常用验证命令
 
-修改代码后依次运行并确认通过：
+日常开发可使用 `cargo test` / `cargo clippy` 做快速增量验证；修改完成收尾时确认以下检查通过：
 
 ```bash
-cargo clippy --all-targets -- -D warnings
 cargo fmt --check
-cargo test
-cargo build --release
-nix build --no-link
+nix flake check
 ```
+
+其中 `nix flake check` 已在 Nix 沙盒内完整覆盖 release 构建、`cargo test` 与 `cargo clippy --all-targets -- -D warnings`（需查看实时构建/测试日志时加 `-L`）。
 
 注意事项：
 - 沙盒内允许访问 `index.crates.io`，新增依赖时可直接先在沙盒内运行 `cargo add` 解析版本并更新 `Cargo.lock`（仅下载新 `.crate` 包到 `~/.cargo` 时再单独执行 `cargo fetch`）。
-- Nix 纯 Flake 评估仅可见已 `git add` 的文件，新增或修改文件后需先 `git add` 再跑 `nix build`。
+- Nix 纯 Flake 评估仅可见已跟踪文件，新增（未跟踪）文件需先 `git add`（或 `git add -N`）再跑 `nix flake check`。
 - 升级 `Cargo.toml` 中 `SpacemanDMM` 的 `rev` 后，须同步更新 `flake.nix` 中 `vendorCargoDeps.outputHashes` 的 key 与 hash。

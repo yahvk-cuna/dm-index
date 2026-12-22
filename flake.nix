@@ -100,10 +100,6 @@
               cargoClippyExtraArgs = "--all-targets -- --deny warnings";
             }
           );
-
-          dm-index-fmt = c.craneLib.cargoFmt {
-            inherit (c.commonArgs) src;
-          };
         }
       );
 
