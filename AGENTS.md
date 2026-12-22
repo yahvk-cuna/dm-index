@@ -31,5 +31,6 @@ nix build --no-link
 ```
 
 注意事项：
+- 沙盒内允许访问 `index.crates.io`，新增依赖时可直接先在沙盒内运行 `cargo add` 解析版本并更新 `Cargo.lock`（仅下载新 `.crate` 包到 `~/.cargo` 时再单独执行 `cargo fetch`）。
 - Nix 纯 Flake 评估仅可见已 `git add` 的文件，新增或修改文件后需先 `git add` 再跑 `nix build`。
 - 升级 `Cargo.toml` 中 `SpacemanDMM` 的 `rev` 后，须同步更新 `flake.nix` 中的 `cargoLock.outputHashes."dreammaker-0.1.0"`。
