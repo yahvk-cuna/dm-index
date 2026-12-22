@@ -580,6 +580,39 @@ pub fn extract_candidate_macro_idents(code: &str) -> Vec<(String, bool)> {
     found
 }
 
+/// Extract candidate `IDENT.member` field accesses from DM code or macro bodies,
+/// skipping comments, strings, raw strings, path/member-prefixed bases, and
+/// method calls (`IDENT.member(...)`).
+pub fn extract_candidate_dotted_vars(code: &str) -> Vec<(String, String)> {
+    let tokens: Vec<SpanToken> = lex_tokens(code)
+        .into_iter()
+        .filter(|st| !is_ws_token(&st.token))
+        .collect();
+    let bytes = code.as_bytes();
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+
+    for w in tokens.windows(3) {
+        let (Token::Ident(base, _), Token![.], Token::Ident(member, _)) =
+            (&w[0].token, &w[1].token, &w[2].token)
+        else {
+            continue;
+        };
+        if is_member_or_path_prefixed(bytes, w[0].start_byte)
+            || is_dm_keyword(base.as_str())
+            || bytes.get(w[2].end_byte) == Some(&b'(')
+        {
+            continue;
+        }
+        let key = (base.to_string(), member.to_string());
+        if seen.insert(key.clone()) {
+            found.push(key);
+        }
+    }
+
+    found
+}
+
 fn strip_balanced_outer_parens<'a>(mut toks: &'a [&'a SpanToken]) -> &'a [&'a SpanToken] {
     while toks.len() >= 2
         && matches!(toks[0].token, Token!['('])
@@ -903,6 +936,27 @@ mod tests {
             vec![
                 ("REAL_IN_INTERP".to_owned(), false),
                 ("REAL_MACRO".to_owned(), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn extract_candidate_dotted_vars_skips_calls_comments_and_strings() {
+        let code = indoc! {r#"
+            // SSmobs.ignored_comment
+            var/x = "SSmobs.ignored_str"
+            SSmobs.fire()
+            var/dt = (SSmobs.wait / 10)
+            var/again = SSmobs.wait + GLOB.tick_rate
+            holder.nested.leaf
+        "#};
+        let vars = extract_candidate_dotted_vars(code);
+        assert_eq!(
+            vars,
+            vec![
+                ("SSmobs".to_owned(), "wait".to_owned()),
+                ("GLOB".to_owned(), "tick_rate".to_owned()),
+                ("holder".to_owned(), "nested".to_owned()),
             ]
         );
     }

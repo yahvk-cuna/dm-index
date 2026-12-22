@@ -17,8 +17,8 @@ use crate::db::{
 };
 use crate::indexer::{EnsureIndexResult, ensure_index, prepare_context};
 use crate::query::{
-    IndexStatusJson, QueryOpts, cmd_children, cmd_file, cmd_find, cmd_macro, cmd_proc, cmd_refs,
-    cmd_sql, cmd_status, cmd_type,
+    IndexStatusJson, QueryOpts, cmd_children, cmd_file, cmd_find, cmd_get, cmd_macro, cmd_proc,
+    cmd_refs, cmd_sql, cmd_status, cmd_type,
 };
 
 fn print_up_to_date(
@@ -238,6 +238,7 @@ fn run() -> Result<()> {
             *no_fold || *raw,
         )?,
         Command::Macro { names, depth } => cmd_macro(&conn, &opts, names, *depth)?,
+        Command::Get { symbols } => cmd_get(&conn, &opts, symbols)?,
         Command::Refs { symbol, kind, file } => {
             cmd_refs(&conn, &opts, symbol, *kind, file.as_deref())?
         }

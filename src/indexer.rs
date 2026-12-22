@@ -710,6 +710,15 @@ pub fn build_index_with_context(
                         load_order,
                         is_decl
                     ])?;
+                    if type_path.is_empty() {
+                        stmt_fts.execute(params![
+                            "var",
+                            vname.as_str(),
+                            "",
+                            vname.as_str(),
+                            vrel.as_deref().unwrap_or("")
+                        ])?;
+                    }
                     var_count += 1;
 
                     // Record type-path and macro refs inside var values using dreammaker's

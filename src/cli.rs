@@ -138,6 +138,13 @@ pub enum Command {
         depth: usize,
     },
 
+    /// Look up one or more symbols of any kind (var, IDENT.member, /type.member, macro, type, proc)
+    Get {
+        /// One or more symbols or dotted expressions (e.g. SSmobs.wait, REM, /datum/reagent)
+        #[arg(required = true)]
+        symbols: Vec<String>,
+    },
+
     /// Find references to a type path, proc, macro/signal, or member var
     Refs {
         /// Symbol name or type path
@@ -234,6 +241,7 @@ pub enum SymbolKind {
     Type,
     Proc,
     Macro,
+    Var,
 }
 
 impl SymbolKind {
@@ -242,6 +250,7 @@ impl SymbolKind {
             SymbolKind::Type => "type",
             SymbolKind::Proc => "proc",
             SymbolKind::Macro => "macro",
+            SymbolKind::Var => "var",
         }
     }
 }

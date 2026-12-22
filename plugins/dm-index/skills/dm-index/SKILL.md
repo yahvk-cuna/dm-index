@@ -6,9 +6,9 @@ description: >-
   working in a BYOND / SS13 / DreamMaker repo—including answering gameplay or
   mechanics questions (reagents, items, mobs, effects, abilities, recipes) or
   inspecting DM types, inheritance chains, merged vars, `modular_*` overrides,
-  proc implementations, macros, signal/symbol references, file outlines, or
-  subtype trees. Only fall back to `rg` for literal strings, comments, or
-  non-DM files.
+  proc implementations, macros, global vars (including dotted `GLOBAL.member`
+  lookups), signal/symbol references, file outlines, or subtype trees. Only fall
+  back to `rg` for literal strings, comments, or non-DM files.
 ---
 
 # DreamMaker Source Indexing & Slicing (`dm-index`)
@@ -55,15 +55,24 @@ Accepts bare proc names (`on_mob_life`) or qualified paths (`/datum/reagent/proc
   - Leading `/` + trailing `/*` (subtree): `--owner /datum/reagent/*` matches the type and all descendants.
   - Otherwise (substring): `--owner lidocaine` matches case-insensitively.
 - `--file <SUBSTR>`: Filter by relative file path substring (e.g. `--file modular_`).
-- `--code`: Slice the proc body (strips comments by default, applies `--fold-macro`, expands multi-line macro calls to their closing `)`, and appends a deduplicated `[macros]` section at the end).
+- `--code`: Slice the proc body (strips comments by default, applies `--fold-macro`, expands multi-line macro calls to their closing `)`, and appends deduplicated `[macros]` and `[vars]` footers at the end; `[vars]` resolves non-empty default values for referenced top-level global fields like `SSmobs.wait` across both the proc body and expanded macros, showing `(default, expr: ...)`).
 - `--hash`: Compute a normalized XXH3-64 fingerprint (`xxh3:<16-hex-chars>`) for each matched proc body (ignores comments, whitespace, and folded `--fold-macro` arguments; works with or without `--code`).
 - `--with-parents`: Implies `--code` and recursively expands `..()` parent/prior-override implementations.
 - `--macros <smart|all|none>`: Control the `[macros]` section in `--code` output (default `smart`: omits pure string tags and bitmasks, keeps signatures only for long functional macros, exempts same-file local macros, and expands nested macros; `all` includes full bodies; `none` omits `[macros]`).
 - `--keep-comments`: Keep source comments while still applying `--fold-macro`.
 - `--no-fold` / `--raw`: Disable `--fold-macro` folding (`--raw` = `--keep-comments --no-fold`).
 
-### `macro <names...>` — Batch `#define` lookup
-Look up one or more macros in one call, returning definitions, parameter lists, and file/line locations in load order.
+### `macro <names...>` — Batch `#define` lookup with nested expansion
+Look up one or more macros in one call, returning definitions, parameter lists, and file/line locations in load order. Nested macro dependencies are expanded by default under a `[macros]` footer (all referenced deps, no `[file:line]`), and non-empty default values for dotted global fields (e.g. `SSmobs.wait`) referenced in macro bodies are listed under `[vars]` (filtered of `null`/`list()`/`""`, keeping `expr` with a `default` hint).
+
+- `--depth <N>`: Maximum nesting depth for expanding referenced macros (default `4`; `0` disables expansion).
+
+### `get <symbols...>` — Unified exact symbol and dotted-expression lookup
+Use when you see an unfamiliar symbol in code and do not want to guess its kind. Accepts one or more targets:
+- `IDENT.member` or `/type/path.member`: Resolves the effective member var along the inheritance chain (including empty defaults such as `null` or `list()`, with `default` and `expr`), or falls back to the proc/verb on that type.
+- Bare macro name: Delegates to `macro` (with nested `[macros]` and `[vars]`).
+- Bare top-level global `var` name (e.g. `SSmobs`): Prints its normalized declared type (or default value) and definition location.
+- `/type/path` or `/type/path/proc/name`: Delegates to `type` (compact summary) or `proc --code --with-parents`.
 
 ### `refs <symbol>` — Symbol reference lookup
 Find references to a type path, proc call, macro/signal (`COMSIG_*`), or member `var` read/write inside procs (for `var`, automatically filters out type declarations and local variables).
@@ -71,8 +80,8 @@ Find references to a type path, proc call, macro/signal (`COMSIG_*`), or member 
 - `--file <SUBSTR>`: Filter by relative file path substring.
 
 ### `find <query>` — Fuzzy / FTS5 symbol search
-Search across types, procs, and macros.
-- `--kind <type|proc|macro>`: Restrict symbol kind.
+Search across types, procs, macros, and top-level global vars (`type_path = ''`, displaying normalized declared type when known).
+- `--kind <type|proc|macro|var>`: Restrict symbol kind.
 - `--file <SUBSTR>`: Filter by relative file path substring.
 - `--limit <N>`: Maximum candidate rows to consider (default `30`).
 
@@ -135,9 +144,11 @@ dm-index children /obj/item/organ/liver --depth 2
 dm-index file medicine_reagents.dm
 ```
 
-### Pattern 4: Batch macros and cross-system references
+### Pattern 4: Batch macros, exact `get`, and cross-system references
 ```bash
-dm-index macro REAGENTS_METABOLISM BLOOD_VOLUME_NORMAL
+dm-index get SSmobs.wait REM
+dm-index macro REM --depth 2
+dm-index find SSmobs --kind var
 dm-index refs COMSIG_MOB_REAGENT_TICK
 dm-index refs overdose_threshold --kind var --file code/modules/reagents
 ```

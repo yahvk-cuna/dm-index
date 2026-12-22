@@ -13,8 +13,8 @@ use crate::cli::{MacroMode, RefKind, SymbolKind};
 use crate::db::{get_meta, git_head_commit, git_is_dirty, is_index_stale, normalize_rel_path};
 use crate::format::{TokenBudget, estimate_tokens};
 use crate::slicer::{
-    expand_unclosed_call_end_line, extract_candidate_macro_idents, hash_proc_code,
-    is_bitmask_macro_body, is_pure_string_macro_body, slice_proc_code,
+    expand_unclosed_call_end_line, extract_candidate_dotted_vars, extract_candidate_macro_idents,
+    hash_proc_code, is_bitmask_macro_body, is_pure_string_macro_body, slice_proc_code,
 };
 
 pub struct QueryOpts<'a> {
@@ -231,6 +231,8 @@ struct FindRow {
     path: String,
     file: String,
     line: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    var_type: Option<String>,
 }
 
 pub fn cmd_find(
@@ -288,6 +290,7 @@ pub fn cmd_find(
                         path: p,
                         file: f,
                         line: None,
+                        var_type: None,
                     });
                 }
             }
@@ -314,6 +317,7 @@ pub fn cmd_find(
                         path: p,
                         file: f,
                         line: None,
+                        var_type: None,
                     });
                 }
             }
@@ -363,6 +367,7 @@ pub fn cmd_find(
                         path: p,
                         file: f,
                         line: ln,
+                        var_type: None,
                     });
                 }
             }
@@ -413,6 +418,7 @@ pub fn cmd_find(
                         path: p,
                         file: f,
                         line: Some(ln),
+                        var_type: None,
                     });
                 }
             }
@@ -455,6 +461,53 @@ pub fn cmd_find(
                         path: name,
                         file: f,
                         line: ln,
+                        var_type: None,
+                    });
+                }
+            }
+        }
+        if kind_str.is_none() || kind_str == Some("var") {
+            let sql = if file_like.is_some() {
+                "SELECT v.name, COALESCE(f.rel_path, ''), v.line, v.var_type
+                 FROM type_vars v LEFT JOIN files f ON v.file_id = f.id
+                 WHERE v.type_path = ''
+                   AND lower(v.name) LIKE ?1 ESCAPE '\\'
+                   AND COALESCE(f.rel_path, '') LIKE ?2 ESCAPE '\\'
+                 ORDER BY v.load_order DESC
+                 LIMIT ?3"
+            } else {
+                "SELECT v.name, COALESCE(f.rel_path, ''), v.line, v.var_type
+                 FROM type_vars v LEFT JOIN files f ON v.file_id = f.id
+                 WHERE v.type_path = ''
+                   AND lower(v.name) LIKE ?1 ESCAPE '\\'
+                 ORDER BY v.load_order DESC
+                 LIMIT ?2"
+            };
+            let mut stmt = conn.prepare(sql)?;
+            let mapper = |r: &rusqlite::Row<'_>| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            };
+            let items: Vec<_> = if let Some(ref fl) = file_like {
+                stmt.query_map(params![like_pat, fl, like_limit], mapper)?
+                    .collect::<rusqlite::Result<_>>()?
+            } else {
+                stmt.query_map(params![like_pat, like_limit], mapper)?
+                    .collect::<rusqlite::Result<_>>()?
+            };
+            for (name, f, ln, vt) in items {
+                if seen.insert(("var".to_owned(), name.clone())) {
+                    rows.push(FindRow {
+                        kind: "var".to_owned(),
+                        name: name.clone(),
+                        path: name,
+                        file: f,
+                        line: ln,
+                        var_type: vt.and_then(|s| normalize_var_type_path(conn, &s).or(Some(s))),
                     });
                 }
             }
@@ -559,6 +612,48 @@ pub fn cmd_find(
                         row.file = f;
                     }
                 }
+                "var" => {
+                    let res = if let Some(ref fl) = file_like {
+                        conn.query_row(
+                            "SELECT v.line, COALESCE(f.rel_path, ''), v.var_type
+                             FROM type_vars v LEFT JOIN files f ON v.file_id = f.id
+                             WHERE v.type_path = '' AND v.name = ?1
+                               AND COALESCE(f.rel_path, '') LIKE ?2 ESCAPE '\\'
+                             ORDER BY v.load_order DESC LIMIT 1",
+                            params![row.name, fl],
+                            |r| {
+                                Ok((
+                                    r.get::<_, Option<i64>>(0)?,
+                                    r.get::<_, String>(1)?,
+                                    r.get::<_, Option<String>>(2)?,
+                                ))
+                            },
+                        )
+                        .optional()?
+                    } else {
+                        conn.query_row(
+                            "SELECT v.line, COALESCE(f.rel_path, ''), v.var_type
+                             FROM type_vars v LEFT JOIN files f ON v.file_id = f.id
+                             WHERE v.type_path = '' AND v.name = ?1
+                             ORDER BY v.load_order DESC LIMIT 1",
+                            [&row.name],
+                            |r| {
+                                Ok((
+                                    r.get::<_, Option<i64>>(0)?,
+                                    r.get::<_, String>(1)?,
+                                    r.get::<_, Option<String>>(2)?,
+                                ))
+                            },
+                        )
+                        .optional()?
+                    };
+                    if let Some((ln, f, vt)) = res {
+                        row.line = ln;
+                        row.file = f;
+                        row.var_type =
+                            vt.and_then(|s| normalize_var_type_path(conn, &s).or(Some(s)));
+                    }
+                }
                 _ => {}
             }
         }
@@ -580,12 +675,15 @@ pub fn cmd_find(
             (false, None) => r.file,
             _ => "(builtins)".to_owned(),
         };
-        let line = format!("{:<5} {}  [{}]\n", r.kind, r.path, loc);
+        let line = match &r.var_type {
+            Some(vt) => format!("{:<5} {} : {}  [{}]\n", r.kind, r.path, vt, loc),
+            None => format!("{:<5} {}  [{}]\n", r.kind, r.path, loc),
+        };
         if !budget.try_push_item(&line) {
             break;
         }
     }
-    Ok(budget.finish("narrow with --kind type|proc|macro or --file <substr>"))
+    Ok(budget.finish("narrow with --kind type|proc|macro|var or --file <substr>"))
 }
 
 pub fn cmd_file(conn: &Connection, opts: &QueryOpts, raw_path: &str) -> Result<String> {
@@ -1184,10 +1282,230 @@ struct ProcOutputItem {
     hash: Option<String>,
     code: Option<String>,
     macros: Vec<MacroSummary>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    vars: Vec<ResolvedVar>,
     #[serde(skip_serializing_if = "is_zero")]
     omitted_macros: usize,
     #[serde(skip)]
     omitted_macro_names: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct ResolvedVar {
+    symbol: String,
+    owner_path: String,
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    var_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    const_value: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    raw_expr: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    line: Option<i64>,
+}
+
+fn normalize_var_type_path(conn: &Connection, raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    loop {
+        let rest = s
+            .strip_prefix("static/")
+            .or_else(|| s.strip_prefix("global/"))
+            .or_else(|| s.strip_prefix("const/"))
+            .or_else(|| s.strip_prefix("tmp/"))
+            .or_else(|| s.strip_prefix("final/"));
+        match rest {
+            Some(r) => s = r,
+            None => break,
+        }
+    }
+    let trimmed = s.trim_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = format!("/{trimmed}");
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM types WHERE path = ?1 LIMIT 1",
+            [&candidate],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    if exists.is_some() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+fn is_empty_default_var(const_value: Option<&str>, raw_expr: Option<&str>) -> bool {
+    let cv = const_value.map(str::trim).filter(|s| !s.is_empty());
+    let re = raw_expr.map(str::trim).filter(|s| !s.is_empty());
+    let eff = match (cv, re) {
+        (Some(c), _) => c,
+        (None, Some(r)) => r,
+        (None, None) => return true,
+    };
+    matches!(eff, "null" | "list()" | "\"\"" | "''")
+}
+
+fn format_var_value_part(v: &ResolvedVar) -> String {
+    let cv = v
+        .const_value
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let re = v
+        .raw_expr
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match (cv, re) {
+        (Some(c), Some(r)) if c != r => format!("{c}  (default, expr: {r})"),
+        (Some(c), _) => format!("{c}  (default)"),
+        (None, Some(r)) => format!("{r}  (default)"),
+        (None, None) => "(default: unset)".to_owned(),
+    }
+}
+
+fn format_var_footer_line(v: &ResolvedVar) -> String {
+    let val = format_var_value_part(v);
+    if v.const_value.is_some() || v.raw_expr.is_some() {
+        format!("  {} = {val}\n", v.symbol)
+    } else {
+        format!("  {}  {val}\n", v.symbol)
+    }
+}
+
+fn resolve_type_member_var(
+    conn: &Connection,
+    owner_path: &str,
+    member: &str,
+    symbol: String,
+) -> Result<Option<ResolvedVar>> {
+    let mut cur = owner_path.to_owned();
+    let mut visited = HashSet::new();
+    while !cur.is_empty() && visited.insert(cur.clone()) {
+        let row: Option<ResolvedVar> = conn
+            .query_row(
+                "SELECT v.var_type, v.const_value, v.raw_expr, f.rel_path, v.line
+                 FROM type_vars v LEFT JOIN files f ON v.file_id = f.id
+                 WHERE v.type_path = ?1 AND v.name = ?2
+                 ORDER BY v.load_order DESC
+                 LIMIT 1",
+                params![cur, member],
+                |r| {
+                    Ok(ResolvedVar {
+                        symbol: symbol.clone(),
+                        owner_path: cur.clone(),
+                        name: member.to_owned(),
+                        var_type: r.get(0)?,
+                        const_value: r.get(1)?,
+                        raw_expr: r.get(2)?,
+                        file: r.get(3)?,
+                        line: r.get(4)?,
+                    })
+                },
+            )
+            .optional()?;
+        if let Some(rv) = row {
+            return Ok(Some(rv));
+        }
+        let parent: Option<String> = conn
+            .query_row(
+                "SELECT parent_path FROM types WHERE path = ?1",
+                [&cur],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        match parent {
+            Some(p) if !p.is_empty() => cur = p,
+            _ => break,
+        }
+    }
+    Ok(None)
+}
+
+fn resolve_global_var_decl(conn: &Connection, name: &str) -> Result<Option<ResolvedVar>> {
+    let row: Option<ResolvedVar> = conn
+        .query_row(
+            "SELECT v.var_type, v.const_value, v.raw_expr, f.rel_path, v.line
+             FROM type_vars v LEFT JOIN files f ON v.file_id = f.id
+             WHERE v.type_path = '' AND v.name = ?1
+             ORDER BY v.load_order DESC
+             LIMIT 1",
+            [name],
+            |r| {
+                Ok(ResolvedVar {
+                    symbol: name.to_owned(),
+                    owner_path: String::new(),
+                    name: name.to_owned(),
+                    var_type: r.get(0)?,
+                    const_value: r.get(1)?,
+                    raw_expr: r.get(2)?,
+                    file: r.get(3)?,
+                    line: r.get(4)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(row.map(|mut rv| {
+        rv.var_type = rv
+            .var_type
+            .and_then(|s| normalize_var_type_path(conn, &s).or(Some(s)));
+        rv
+    }))
+}
+
+fn resolve_dotted_global_var(
+    conn: &Connection,
+    base: &str,
+    member: &str,
+) -> Result<Option<ResolvedVar>> {
+    let raw_vt: Option<String> = conn
+        .query_row(
+            "SELECT var_type FROM type_vars
+             WHERE type_path = '' AND name = ?1
+             ORDER BY load_order DESC
+             LIMIT 1",
+            [base],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let Some(vt) = raw_vt else {
+        return Ok(None);
+    };
+    let Some(type_path) = normalize_var_type_path(conn, &vt) else {
+        return Ok(None);
+    };
+    resolve_type_member_var(conn, &type_path, member, format!("{base}.{member}"))
+}
+
+fn collect_footer_vars_from_texts<'a>(
+    conn: &Connection,
+    texts: impl IntoIterator<Item = &'a str>,
+    seen: &mut HashSet<(String, String)>,
+) -> Result<Vec<ResolvedVar>> {
+    let mut out = Vec::new();
+    for text in texts {
+        for (base, member) in extract_candidate_dotted_vars(text) {
+            if !seen.insert((base.clone(), member.clone())) {
+                continue;
+            }
+            if let Some(rv) = resolve_dotted_global_var(conn, &base, &member)?
+                && !is_empty_default_var(rv.const_value.as_deref(), rv.raw_expr.as_deref())
+            {
+                out.push(rv);
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Serialize, Clone)]
@@ -1847,6 +2165,8 @@ fn cmd_proc_inner(
     let mut merged_macros: Vec<MacroSummary> = Vec::new();
     let mut merged_macro_idx: HashMap<String, usize> = HashMap::new();
     let mut merged_omitted: HashSet<String> = HashSet::new();
+    let mut merged_vars: Vec<ResolvedVar> = Vec::new();
+    let mut merged_var_seen: HashSet<String> = HashSet::new();
     let mut reserved_macro_tokens = 0usize;
 
     for pr in rows {
@@ -1940,6 +2260,16 @@ fn cmd_proc_inner(
             .unwrap_or(0);
             extra_macro_tokens += new_hint_cost.saturating_sub(old_hint_cost);
         }
+        if !item.vars.is_empty() {
+            if merged_vars.is_empty() {
+                extra_macro_tokens += estimate_tokens("[vars]\n");
+            }
+            for v in &item.vars {
+                if !merged_var_seen.contains(&v.symbol) {
+                    extra_macro_tokens += estimate_tokens(&format_var_footer_line(v));
+                }
+            }
+        }
 
         if opts.max_tokens > 0
             && budget.shown > 0
@@ -1974,6 +2304,11 @@ fn cmd_proc_inner(
                 merged_omitted.insert(name);
             }
         }
+        for v in item.vars {
+            if merged_var_seen.insert(v.symbol.clone()) {
+                merged_vars.push(v);
+            }
+        }
         reserved_macro_tokens += extra_macro_tokens;
     }
 
@@ -1987,6 +2322,12 @@ fn cmd_proc_inner(
             merged_macros.iter().any(|m| m.body.is_none()),
         ) {
             budget.push_raw(&hint);
+        }
+    }
+    if !merged_vars.is_empty() {
+        budget.push_raw("[vars]\n");
+        for v in &merged_vars {
+            budget.push_raw(&format_var_footer_line(v));
         }
     }
 
@@ -2073,6 +2414,19 @@ fn build_proc_output_item(
         (None, None, Vec::new(), Vec::new())
     };
 
+    let vars_used = if let Some(ref code_str) = sliced {
+        let mut seen_vars = HashSet::new();
+        let mut texts: Vec<&str> = vec![code_str.as_str()];
+        for m in &macros_used {
+            if let Some(body) = m.body.as_deref() {
+                texts.push(body);
+            }
+        }
+        collect_footer_vars_from_texts(conn, texts, &mut seen_vars)?
+    } else {
+        Vec::new()
+    };
+
     let omitted_macros = omitted_names.len();
     Ok(ProcOutputItem {
         owner: pr.owner,
@@ -2088,6 +2442,7 @@ fn build_proc_output_item(
         hash,
         code: sliced,
         macros: macros_used,
+        vars: vars_used,
         omitted_macros,
         omitted_macro_names: omitted_names,
     })
@@ -2116,6 +2471,8 @@ pub fn cmd_macro(
         items: Vec<MacroOut>,
         #[serde(skip_serializing_if = "Vec::is_empty")]
         expanded: Vec<MacroSummary>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        vars: Vec<ResolvedVar>,
         #[serde(skip_serializing_if = "Vec::is_empty")]
         missing: Vec<String>,
     }
@@ -2177,6 +2534,18 @@ pub fn cmd_macro(
         }
     }
 
+    let mut vars = Vec::new();
+    if !out.is_empty() {
+        let mut seen_vars = HashSet::new();
+        let mut texts: Vec<&str> = out.iter().map(|m| m.body.as_str()).collect();
+        for m in &expanded {
+            if let Some(body) = m.body.as_deref() {
+                texts.push(body);
+            }
+        }
+        vars = collect_footer_vars_from_texts(conn, texts, &mut seen_vars)?;
+    }
+
     if opts.json {
         let total = out.len();
         let mut s = if opts.max_tokens == 0 {
@@ -2186,6 +2555,7 @@ pub fn cmd_macro(
                 shown: total,
                 items: out,
                 expanded,
+                vars,
                 missing,
             })?
         } else {
@@ -2195,6 +2565,7 @@ pub fn cmd_macro(
                 shown: total,
                 items: Vec::new(),
                 expanded: Vec::new(),
+                vars: Vec::new(),
                 missing: missing.clone(),
             };
             let overhead = estimate_tokens(&serde_json::to_string(&empty_env)?) + 2;
@@ -2224,12 +2595,26 @@ pub fn cmd_macro(
                     kept_expanded.push(exp);
                 }
             }
+            let mut kept_vars = Vec::new();
+            if !truncated {
+                for rv in vars {
+                    let ser = serde_json::to_string(&rv)?;
+                    let cost = estimate_tokens(&ser) + 1;
+                    if used + cost > opts.max_tokens {
+                        truncated = true;
+                        break;
+                    }
+                    used += cost;
+                    kept_vars.push(rv);
+                }
+            }
             serde_json::to_string(&MacroJsonEnvelope {
                 truncated,
                 total,
                 shown: kept_items.len(),
                 items: kept_items,
                 expanded: kept_expanded,
+                vars: kept_vars,
                 missing,
             })?
         };
@@ -2276,7 +2661,261 @@ pub fn cmd_macro(
             budget.push_raw(&line);
         }
     }
+    if !vars.is_empty() {
+        let mut header_pushed = false;
+        let header = if !expanded.is_empty() {
+            "[vars]\n"
+        } else {
+            "\n[vars]\n"
+        };
+        let header_cost = estimate_tokens(header);
+        for v in &vars {
+            let line = format_var_footer_line(v);
+            let cost = estimate_tokens(&line);
+            let needed = if header_pushed {
+                cost
+            } else {
+                header_cost + cost
+            };
+            if opts.max_tokens > 0 && budget.used_tokens + needed > opts.max_tokens {
+                break;
+            }
+            if !header_pushed {
+                budget.push_raw(header);
+                header_pushed = true;
+            }
+            budget.push_raw(&line);
+        }
+    }
     Ok(budget.finish("increase --max-tokens or query fewer macros"))
+}
+
+pub fn cmd_get(conn: &Connection, opts: &QueryOpts, symbols: &[String]) -> Result<String> {
+    #[derive(Serialize)]
+    struct GetJsonEnvelope {
+        items: Vec<serde_json::Value>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        missing: Vec<String>,
+    }
+
+    let mut text_blocks: Vec<String> = Vec::new();
+    let mut json_items: Vec<serde_json::Value> = Vec::new();
+    let mut missing: Vec<String> = Vec::new();
+
+    let single_opts = QueryOpts {
+        root: opts.root,
+        json: opts.json,
+        max_tokens: opts.max_tokens,
+        fold_macros: opts.fold_macros,
+    };
+
+    for raw in symbols {
+        let sym = raw.trim();
+        if sym.is_empty() {
+            continue;
+        }
+
+        // 1. Dotted expression: `IDENT.member` or `/type/path.member`.
+        if let Some((base, member)) = sym.rsplit_once('.')
+            && !base.is_empty()
+            && !member.is_empty()
+        {
+            let resolved_var = if base.starts_with('/') {
+                resolve_type_member_var(conn, base, member, sym.to_owned())?
+            } else {
+                resolve_dotted_global_var(conn, base, member)?
+            };
+            if let Some(rv) = resolved_var {
+                if opts.json {
+                    let mut val = serde_json::to_value(&rv)?;
+                    val["kind"] = serde_json::json!("var");
+                    json_items.push(val);
+                } else {
+                    let loc = match (rv.file.as_deref(), rv.line) {
+                        (Some(f), Some(l)) => format!("{f}:{l}"),
+                        _ => "(unknown)".to_owned(),
+                    };
+                    let val_part = format_var_value_part(&rv);
+                    let owner_part = if rv.owner_path.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{}, ", rv.owner_path)
+                    };
+                    if rv.const_value.is_some() || rv.raw_expr.is_some() {
+                        text_blocks.push(format!(
+                            "var {} = {}  [{owner_part}{loc}]\n",
+                            rv.symbol, val_part
+                        ));
+                    } else {
+                        text_blocks.push(format!(
+                            "var {}  {}  [{owner_part}{loc}]\n",
+                            rv.symbol, val_part
+                        ));
+                    }
+                }
+                continue;
+            }
+            // Fallback: check if `member` is a proc/verb on the target type.
+            let target_type = if base.starts_with('/') {
+                Some(base.to_owned())
+            } else {
+                resolve_global_var_decl(conn, base)?
+                    .and_then(|v| v.var_type)
+                    .and_then(|vt| normalize_var_type_path(conn, &vt))
+            };
+            if let Some(tt) = target_type {
+                let proc_target = format!("{tt}/proc/{member}");
+                let res = cmd_proc(
+                    conn,
+                    &single_opts,
+                    &[proc_target],
+                    None,
+                    None,
+                    true,
+                    false,
+                    true,
+                    MacroMode::Smart,
+                    false,
+                    false,
+                )?;
+                let found_proc = if opts.json {
+                    let v: serde_json::Value = serde_json::from_str(&res)?;
+                    if v["total"].as_u64().unwrap_or(0) > 0 {
+                        json_items.push(v);
+                        true
+                    } else {
+                        false
+                    }
+                } else if !res.starts_with("no proc matching") {
+                    text_blocks.push(res);
+                    true
+                } else {
+                    false
+                };
+                if found_proc {
+                    continue;
+                }
+            }
+            missing.push(sym.to_owned());
+            continue;
+        }
+
+        // 2. Absolute DM path: `/type/path` or `/type/path/proc/name`.
+        if sym.starts_with('/') {
+            if sym.contains("/proc/") || sym.contains("/verb/") {
+                let res = cmd_proc(
+                    conn,
+                    &single_opts,
+                    &[sym.to_owned()],
+                    None,
+                    None,
+                    true,
+                    false,
+                    true,
+                    MacroMode::Smart,
+                    false,
+                    false,
+                )?;
+                if opts.json {
+                    let v: serde_json::Value = serde_json::from_str(&res)?;
+                    if v["total"].as_u64().unwrap_or(0) > 0 {
+                        json_items.push(v);
+                    } else {
+                        missing.push(sym.to_owned());
+                    }
+                } else if res.starts_with("no proc matching") {
+                    missing.push(sym.to_owned());
+                } else {
+                    text_blocks.push(res);
+                }
+            } else {
+                let res = cmd_type(
+                    conn,
+                    &single_opts,
+                    &[sym.to_owned()],
+                    false,
+                    false,
+                    false,
+                    false,
+                )?;
+                if opts.json {
+                    let v: serde_json::Value = serde_json::from_str(&res)?;
+                    if v["total"].as_u64().unwrap_or(0) > 0 {
+                        json_items.push(v);
+                    } else {
+                        missing.push(sym.to_owned());
+                    }
+                } else if res.starts_with("type not found:") {
+                    missing.push(sym.to_owned());
+                } else {
+                    text_blocks.push(res);
+                }
+            }
+            continue;
+        }
+
+        // 3. Bare identifier: check exact macro, then exact top-level global var.
+        let has_macro: Option<i64> = conn
+            .query_row("SELECT 1 FROM macros WHERE name = ?1 LIMIT 1", [sym], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        if has_macro.is_some() {
+            let res = cmd_macro(
+                conn,
+                &single_opts,
+                &[sym.to_owned()],
+                MAX_NESTED_MACRO_DEPTH,
+            )?;
+            if opts.json {
+                json_items.push(serde_json::from_str(&res)?);
+            } else {
+                text_blocks.push(res);
+            }
+            continue;
+        }
+
+        if let Some(rv) = resolve_global_var_decl(conn, sym)? {
+            if opts.json {
+                let mut val = serde_json::to_value(&rv)?;
+                val["kind"] = serde_json::json!("var");
+                json_items.push(val);
+            } else {
+                let loc = match (rv.file.as_deref(), rv.line) {
+                    (Some(f), Some(l)) => format!("{f}:{l}"),
+                    _ => "(unknown)".to_owned(),
+                };
+                match &rv.var_type {
+                    Some(vt) => text_blocks.push(format!("var {} : {}  [{loc}]\n", rv.name, vt)),
+                    None => {
+                        let val_part = format_var_value_part(&rv);
+                        text_blocks.push(format!("var {} = {}  [{loc}]\n", rv.name, val_part));
+                    }
+                }
+            }
+            continue;
+        }
+
+        missing.push(sym.to_owned());
+    }
+
+    if opts.json {
+        let mut s = serde_json::to_string(&GetJsonEnvelope {
+            items: json_items,
+            missing,
+        })?;
+        s.push('\n');
+        return Ok(s);
+    }
+
+    let mut out = text_blocks.join("\n");
+    for m in missing {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&format!("not found: {m}  (try `dm-index find {m}`)\n"));
+    }
+    Ok(out)
 }
 
 pub fn cmd_refs(
@@ -4800,5 +5439,148 @@ mod tests {
         let jd0 = cmd_macro(&conn, &jopts, &["REM".to_owned()], 0).unwrap();
         let val0: serde_json::Value = serde_json::from_str(&jd0).unwrap();
         assert!(val0.get("expanded").is_none());
+    }
+
+    #[test]
+    fn global_vars_find_footers_and_get_command() {
+        let (dir, _db, conn) = build_fixture(
+            "global_vars_and_get",
+            &[
+                (
+                    "code/defines.dm",
+                    indoc! {r#"
+                        #define REAGENTS_METABOLISM 0.2
+                        #define SSMOBS_DT (SSmobs.wait/10)
+                        #define REAGENTS_EFFECT_MULTIPLIER (1/(REAGENTS_METABOLISM * SSMOBS_DT))
+                        #define REM REAGENTS_EFFECT_MULTIPLIER
+                        #define EMPTY_CHECK (SSmobs.empty_list + SSmobs.empty_ref)
+                    "#},
+                ),
+                (
+                    "code/subsystems.dm",
+                    indoc! {r#"
+                        /datum/controller
+                        /datum/controller/subsystem
+                        	var/wait = 20
+                        	var/empty_ref = null
+                        	var/list/empty_list = list()
+                        	proc/fire()
+                        		return TRUE
+                        /datum/controller/subsystem/mobs
+                        	wait = (2 * 10)
+                        var/global/datum/controller/subsystem/mobs/SSmobs
+                        /datum/worker/proc/tick(mob/target)
+                        	var/scale = REM
+                        	target.health += SSmobs.wait
+                        	SSmobs.fire()
+                        	return scale + SSmobs.empty_ref
+                        /datum/worker/proc/direct_only()
+                        	return SSmobs.wait
+                    "#},
+                ),
+            ],
+        );
+        let opts = QueryOpts {
+            root: dir.path(),
+            json: false,
+            max_tokens: 2000,
+            fold_macros: &[],
+        };
+        let jopts = QueryOpts {
+            root: dir.path(),
+            json: true,
+            max_tokens: 2000,
+            fold_macros: &[],
+        };
+
+        // 1. `find` includes top-level global vars (both unfiltered and `--kind var`).
+        let found = cmd_find(&conn, &opts, "SSmobs", None, None, 10).unwrap();
+        assert!(
+            found.contains(
+                "var   SSmobs : /datum/controller/subsystem/mobs  [code/subsystems.dm:10]"
+            ),
+            "unexpected find output:\n{found}"
+        );
+        let found_var = cmd_find(&conn, &opts, "SSmobs", Some(SymbolKind::Var), None, 10).unwrap();
+        assert!(found_var.contains("var   SSmobs"));
+        assert!(!found_var.contains("macro "));
+
+        // 2. `macro REM` emits `[vars]` footer with `default`, `expr`, and filters empty defaults.
+        let mac = cmd_macro(&conn, &opts, &["REM".to_owned()], MAX_NESTED_MACRO_DEPTH).unwrap();
+        assert!(mac.contains("[vars]\n"), "missing [vars] in macro:\n{mac}");
+        let (_, vars_sec) = mac.split_once("[vars]\n").unwrap();
+        assert!(
+            vars_sec.contains("  SSmobs.wait = 20  (default, expr: (2 * 10))\n"),
+            "unexpected [vars] line:\n{vars_sec}"
+        );
+
+        let mac_empty = cmd_macro(
+            &conn,
+            &opts,
+            &["EMPTY_CHECK".to_owned()],
+            MAX_NESTED_MACRO_DEPTH,
+        )
+        .unwrap();
+        assert!(
+            !mac_empty.contains("[vars]"),
+            "empty defaults (null/list()) should be filtered:\n{mac_empty}"
+        );
+
+        // 3. `proc --code` emits deduplicated `[vars]` footer, skips locals/methods/empty defaults.
+        let proc_out = cmd_proc(
+            &conn,
+            &opts,
+            &["tick".to_owned(), "direct_only".to_owned()],
+            Some("/datum/worker"),
+            None,
+            true,
+            false,
+            false,
+            MacroMode::Smart,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            proc_out.matches("[vars]\n").count(),
+            1,
+            "expected single deduplicated [vars] section:\n{proc_out}"
+        );
+        let (_, pvars) = proc_out.split_once("[vars]\n").unwrap();
+        assert!(pvars.contains("  SSmobs.wait = 20  (default, expr: (2 * 10))\n"));
+        assert!(!pvars.contains("target.health"));
+        assert!(!pvars.contains("SSmobs.fire"));
+        assert!(!pvars.contains("SSmobs.empty_ref"));
+
+        // 4. `get` resolves dotted globals (including empty defaults), global decl, macro, type, proc.
+        let g_wait = cmd_get(&conn, &opts, &["SSmobs.wait".to_owned()]).unwrap();
+        assert!(
+            g_wait.contains("var SSmobs.wait = 20  (default, expr: (2 * 10))  [/datum/controller/subsystem/mobs, code/subsystems.dm:9]"),
+            "unexpected get SSmobs.wait:\n{g_wait}"
+        );
+        let g_empty = cmd_get(&conn, &opts, &["SSmobs.empty_ref".to_owned()]).unwrap();
+        assert!(
+            g_empty.contains("var SSmobs.empty_ref = null  (default)"),
+            "explicit get should show null defaults:\n{g_empty}"
+        );
+        let g_global = cmd_get(&conn, &opts, &["SSmobs".to_owned()]).unwrap();
+        assert!(g_global.contains("var SSmobs : /datum/controller/subsystem/mobs"));
+        let g_rem = cmd_get(&conn, &opts, &["REM".to_owned()]).unwrap();
+        assert!(g_rem.contains("[vars]\n  SSmobs.wait = 20"));
+        let g_missing = cmd_get(&conn, &opts, &["NO_SUCH".to_owned()]).unwrap();
+        assert!(g_missing.contains("not found: NO_SUCH"));
+
+        // JSON contract for `get`.
+        let g_json = cmd_get(
+            &conn,
+            &jopts,
+            &["SSmobs.wait".to_owned(), "NO_SUCH".to_owned()],
+        )
+        .unwrap();
+        let gv: serde_json::Value = serde_json::from_str(&g_json).unwrap();
+        assert_eq!(gv["items"][0]["kind"], "var");
+        assert_eq!(gv["items"][0]["symbol"], "SSmobs.wait");
+        assert_eq!(gv["items"][0]["const_value"], "20");
+        assert_eq!(gv["missing"], serde_json::json!(["NO_SUCH"]));
     }
 }
