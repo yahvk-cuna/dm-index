@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "Token-efficient DreamMaker (.dme/.dm) codebase indexer and symbol slicer backed by SpacemanDMM and SQLite FTS5"
 license = "GPL-3.0-or-later"
-rust-version = "1.88"
+rust-version = "1.91"
 
 [dependencies]
 anyhow = "1"

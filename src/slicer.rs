@@ -510,14 +510,7 @@ pub fn extract_candidate_macro_idents(code: &str) -> Vec<(String, bool)> {
 }
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s[..end].to_owned()
+    s[..s.floor_char_boundary(max_bytes)].to_owned()
 }
 
 /// Extract a compact single-line raw initializer expression for a var assignment
