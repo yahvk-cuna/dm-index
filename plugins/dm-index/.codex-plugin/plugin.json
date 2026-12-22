@@ -1,0 +1,12 @@
+{
+  "name": "dm-index",
+  "version": "0.1.0",
+  "description": "Token-efficient DreamMaker (.dme/.dm) codebase indexing, inheritance inspection, override tracking, and proc slicing via dm-index.",
+  "author": {
+    "name": "yahvk-cuna"
+  },
+  "license": "GPL-3.0-or-later",
+  "repository": "https://github.com/yahvk-cuna/dm-index",
+  "keywords": ["dreammaker", "byond", "ss13", "dm", "indexer"],
+  "skills": "./skills/"
+}

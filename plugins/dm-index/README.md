@@ -1,31 +1,53 @@
-# dm-index Antigravity Plugin
+# dm-index Agent Plugin
 
-This plugin teaches Antigravity how to use [`dm-index`](../../README.md) to query and slice DreamMaker (`.dme` / `.dm`) codebases efficiently.
+This plugin teaches AI coding agents how to use [`dm-index`](../../README.md) to query and slice DreamMaker (`.dme` / `.dm`) codebases efficiently. It ships a single shared [`skills/dm-index/SKILL.md`](skills/dm-index/SKILL.md) for Antigravity, Claude Code, OpenAI Codex, and other skill-compatible harnesses.
 
 ## Prerequisites
 
-Install the `dm-index` CLI binary so it is available in `PATH`, for example via Nix or Cargo:
+The `dm-index` CLI binary must be installed and available on `PATH`. Download a prebuilt binary from [GitHub Releases](https://github.com/yahvk-cuna/dm-index/releases/latest) (Linux x86_64/arm64, macOS Apple Silicon, Windows x86_64), or install via Nix / Cargo:
 
 ```bash
 # Nix
-nix profile install github:<owner>/dm-index
+nix profile install github:yahvk-cuna/dm-index
 
-# Or from a local checkout
-cargo install --path /path/to/dm-index
+# Cargo
+cargo install --git https://github.com/yahvk-cuna/dm-index
 ```
 
-By default, `dm-index` stores its SQLite index under `<cache_dir>/dm-index/<repo>-<hash>.sqlite` (`$XDG_CACHE_HOME` or `$HOME/.cache` on Linux, `$HOME/Library/Caches` on macOS, `%LOCALAPPDATA%` on Windows) so multiple workspaces referencing the same repository automatically share one cache. You can override the defaults via `--root` / `DM_INDEX_ROOT` and `--db` / `DM_INDEX_DB`.
+## Installation
 
-> **Sandbox access:** When running in a sandboxed terminal (such as Antigravity), add `<cache_dir>/dm-index` to the sandbox's allowed read/write paths so index builds and auto-refreshes work without leaving the sandbox. If you prefer not to widen sandbox access, override `--db` / `DM_INDEX_DB` to a sandbox-writable path.
+### Antigravity
 
-## Local Registration
-
-Add the parent `plugins/` directory to `~/.gemini/config/plugins.json`:
-
-```json
-{
-  "entries": [
-    { "path": "/path/to/dm-index/plugins" }
-  ]
-}
+```bash
+agy plugin install https://github.com/yahvk-cuna/dm-index
 ```
+
+### Claude Code
+
+```bash
+/plugin marketplace add yahvk-cuna/dm-index
+/plugin install dm-index@dm-index
+```
+
+### OpenAI Codex
+
+```bash
+codex plugin marketplace add yahvk-cuna/dm-index
+codex plugin add dm-index@dm-index
+```
+
+### DeepSeek Harness / `~/.agents/skills/`
+
+```bash
+npx skills add yahvk-cuna/dm-index --skill dm-index
+```
+
+## Configuration
+
+- **Target repository (`--root` / `DM_INDEX_ROOT`)**: Defaults to the current working directory (`.`). Pass `--root <path>` or set `DM_INDEX_ROOT` when running outside the DM repository root.
+- **Shared index cache (`--db` / `DM_INDEX_DB`)**: Defaults to `<cache_dir>/dm-index/<repo>-<hash>.sqlite`, allowing multiple workspaces of the same repository to share one cache without polluting the working tree:
+  - **Linux**: `$XDG_CACHE_HOME/dm-index` or `$HOME/.cache/dm-index`
+  - **macOS**: `$HOME/Library/Caches/dm-index`
+  - **Windows**: `%LOCALAPPDATA%\dm-index`
+
+> **Sandbox access:** When running in a sandboxed terminal (such as Antigravity, Claude Code, or Codex), add `<cache_dir>/dm-index` to the sandbox's allowed read/write paths so index builds and auto-refreshes work without leaving the sandbox — or point `--db` / `DM_INDEX_DB` to a sandbox-writable path.

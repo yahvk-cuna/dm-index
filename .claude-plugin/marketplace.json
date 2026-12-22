@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-marketplace.json",
+  "name": "dm-index",
+  "owner": {
+    "name": "yahvk-cuna"
+  },
+  "plugins": [
+    {
+      "name": "dm-index",
+      "description": "Token-efficient DreamMaker (.dme/.dm) codebase indexing, inheritance inspection, override tracking, and proc slicing via dm-index.",
+      "source": "./plugins/dm-index"
+    }
+  ]
+}

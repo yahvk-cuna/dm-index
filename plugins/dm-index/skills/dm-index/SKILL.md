@@ -2,9 +2,13 @@
 name: dm-index
 description: >-
   Query and slice DreamMaker (.dme/.dm) source code via the `dm-index` CLI.
-  Trigger whenever inspecting DM types, inheritance chains, merged vars,
-  modular_* overrides, proc implementations, macros, signal/symbol references,
-  file outlines, or subtype trees.
+  MANDATORY: Read FIRST before running `rg`, `fd`, or `read_file` whenever
+  working in a BYOND / SS13 / DreamMaker repo—including answering gameplay or
+  mechanics questions (reagents, items, mobs, effects, abilities, recipes) or
+  inspecting DM types, inheritance chains, merged vars, `modular_*` overrides,
+  proc implementations, macros, signal/symbol references, file outlines, or
+  subtype trees. Only fall back to `rg` for literal strings, comments, or
+  non-DM files.
 ---
 
 # DreamMaker Source Indexing & Slicing (`dm-index`)
