@@ -33,9 +33,11 @@
             version = manifest.package.version;
             src = pkgs.lib.cleanSource ./.;
 
-            LIBSQLITE3_SYS_USE_PKG_CONFIG = "1";
+            # nixpkgs cargoSetupHook (cargoUseSystemLibs) automatically exports
+            # LIBSQLITE3_SYS_USE_PKG_CONFIG=1, overriding rusqlite's `bundled` feature.
             nativeBuildInputs = [ pkgs.pkg-config ];
             buildInputs = [ pkgs.sqlite ];
+            nativeCheckInputs = [ pkgs.git ];
 
             cargoLock = {
               lockFile = ./Cargo.lock;
