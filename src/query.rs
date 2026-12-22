@@ -1746,8 +1746,9 @@ fn build_proc_output_item(
 ) -> Result<ProcOutputItem> {
     let parent_def = if pr.has_parent_call {
         find_immediate_parent_proc(conn, &pr)?.map(|p| {
+            let kind = if p.is_verb { "verb" } else { "proc" };
             format!(
-                "{}/proc/{} [{}:{}-{}]",
+                "{}/{kind}/{} [{}:{}-{}]",
                 display_owner(&p.owner),
                 p.name,
                 p.file,
@@ -3999,5 +4000,75 @@ mod tests {
         assert_eq!(top["override_index"], 2);
         assert_eq!(top["macros"][0]["name"], "NESTED_VAL");
         assert_eq!(top["macros"][0]["body"], "3");
+    }
+
+    #[test]
+    fn proc_with_parents_uses_verb_kind_in_parent_def() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let dme = root.join("test.dme");
+        let dm = root.join("verbs.dm");
+        std::fs::write(&dme, "#include \"verbs.dm\"\n").unwrap();
+        std::fs::write(
+            &dm,
+            "/mob/base\n\tverb/say_hi()\n\t\treturn \"hi\"\n\n/mob/base/child\n\tverb/say_hi()\n\t\treturn ..()\n",
+        )
+        .unwrap();
+
+        let db_path = root.join("idx.sqlite");
+        build_index(root, Some(&dme), &db_path).unwrap();
+        let conn = open_readonly(&db_path).unwrap();
+
+        let opts = QueryOpts {
+            root,
+            json: false,
+            max_tokens: 4000,
+            fold_macros: &[],
+        };
+        let text_out = cmd_proc(
+            &conn,
+            &opts,
+            &["/mob/base/child/verb/say_hi".to_owned()],
+            None,
+            None,
+            true,
+            false,
+            true,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(
+            text_out.contains("..() -> /mob/base/verb/say_hi [verbs.dm:2-3]"),
+            "unexpected text output: {text_out}"
+        );
+        assert!(!text_out.contains("/proc/"));
+
+        let jopts = QueryOpts {
+            root,
+            json: true,
+            max_tokens: 4000,
+            fold_macros: &[],
+        };
+        let json_out = cmd_proc(
+            &conn,
+            &jopts,
+            &["/mob/base/child/verb/say_hi".to_owned()],
+            None,
+            None,
+            true,
+            false,
+            true,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        let val: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+        assert_eq!(
+            val["items"][0]["parent_def"],
+            "/mob/base/verb/say_hi [verbs.dm:2-3]"
+        );
     }
 }
