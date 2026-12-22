@@ -233,8 +233,23 @@ mod tests {
         }
     }
 
+    fn run_git(dir: &Path, args: &[&str]) {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .expect("git available");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     #[test]
-    fn bug_m6_open_readonly_fails_without_creating_file() {
+    fn open_readonly_rejects_missing_file_and_writes() {
         let dir = TempDir::new("ro_missing");
         let missing = dir.0.join("does_not_exist.sqlite");
         assert!(open_readonly(&missing).is_err());
@@ -252,7 +267,7 @@ mod tests {
     }
 
     #[test]
-    fn bug_m6_is_index_stale_detects_root_switch() {
+    fn is_index_stale_detects_missing_db_and_root_switch() {
         let root_a = TempDir::new("root_a");
         let root_b = TempDir::new("root_b");
         fs::write(root_a.0.join("a.dm"), "/datum/foo\n").unwrap();
@@ -260,6 +275,11 @@ mod tests {
         fs::write(&dme_a, "#include \"a.dm\"\n").unwrap();
 
         let db_path = root_a.0.join("idx.sqlite");
+        assert!(
+            is_index_stale(&db_path, &root_a.0, &dme_a).unwrap(),
+            "missing db must be stale"
+        );
+
         build_index(&root_a.0, None, &db_path).unwrap();
 
         assert!(
@@ -269,6 +289,58 @@ mod tests {
         assert!(
             is_index_stale(&db_path, &root_b.0, &dme_a).unwrap(),
             "switching --root must mark index stale"
+        );
+    }
+
+    #[test]
+    fn is_index_stale_detects_git_head_change() {
+        let dir = TempDir::new("git_head");
+        fs::write(dir.0.join("a.dm"), "/datum/foo\n").unwrap();
+        let dme = dir.0.join("a.dme");
+        fs::write(&dme, "#include \"a.dm\"\n").unwrap();
+
+        run_git(&dir.0, &["init"]);
+        run_git(&dir.0, &["config", "user.email", "test@example.com"]);
+        run_git(&dir.0, &["config", "user.name", "Test"]);
+        run_git(&dir.0, &["add", "a.dme", "a.dm"]);
+        run_git(&dir.0, &["commit", "-m", "initial"]);
+
+        let db_path = dir.0.join("idx.sqlite");
+        build_index(&dir.0, None, &db_path).unwrap();
+        assert!(
+            !is_index_stale(&db_path, &dir.0, &dme).unwrap(),
+            "index built at current HEAD must be fresh"
+        );
+
+        fs::write(dir.0.join("a.dm"), "/datum/foo\n/datum/bar\n").unwrap();
+        run_git(&dir.0, &["add", "a.dm"]);
+        run_git(&dir.0, &["commit", "-m", "add bar"]);
+
+        assert!(
+            is_index_stale(&db_path, &dir.0, &dme).unwrap(),
+            "advancing git HEAD must mark index stale"
+        );
+    }
+
+    #[test]
+    fn schema_indexes_support_file_lookup() {
+        let dir = TempDir::new("schema_idx");
+        fs::write(dir.0.join("a.dm"), "/datum/foo\n/datum/bar\n").unwrap();
+        fs::write(dir.0.join("a.dme"), "#include \"a.dm\"\n").unwrap();
+        let db_path = dir.0.join("idx.sqlite");
+        build_index(&dir.0, None, &db_path).unwrap();
+
+        let conn = open_readonly(&db_path).unwrap();
+        let plan: String = conn
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT path, line FROM types WHERE file_id = 1 ORDER BY line, path",
+                [],
+                |r| r.get(3),
+            )
+            .unwrap();
+        assert!(
+            plan.contains("USING INDEX idx_types_file"),
+            "query plan did not use idx_types_file: {plan}"
         );
     }
 }

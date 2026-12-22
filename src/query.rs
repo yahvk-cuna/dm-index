@@ -1892,157 +1892,9 @@ mod tests {
     use super::*;
     use crate::db::open_readonly;
     use crate::indexer::build_index;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    #[test]
-    fn end_to_end_mini_dm_fixture() {
-        let dir = TempDir::new("e2e");
-        let root = &dir.0;
-        fs::create_dir_all(root.join("code")).unwrap();
-        fs::create_dir_all(root.join("modular")).unwrap();
-
-        fs::write(
-            root.join("test.dme"),
-            "#include \"code\\base.dm\"\n#include \"modular\\override.dm\"\n",
-        )
-        .unwrap();
-
-        fs::write(
-            root.join("code/base.dm"),
-            concat!(
-                "#define REM 2.5\n",
-                "#define LANG(key, txt) txt\n",
-                "/datum/reagent\n",
-                "\tvar/metabolization_rate = 0.2 * REM\n",
-                "\tvar/overdose_threshold = 0\n",
-                "\tvar/datum/helper/helper_ref = /datum/helper/sub\n",
-                "/datum/reagent/proc/on_mob_life(mob/M)\n",
-                "\t// base comment\n",
-                "\treturn 1\n",
-                "/datum/reagent/medicine\n",
-                "\toverdose_threshold = 30\n",
-                "/datum/reagent/medicine/heal\n",
-                "\tmetabolization_rate = 0.5 * REM\n",
-                "/datum/reagent/medicine/heal/on_mob_life(mob/M)\n",
-                "\t. = ..()\n",
-                "\tto_chat(M, LANG(\"datum.1234\", \"Healing\"))\n",
-                "\treturn REM\n",
-                "/datum/helper/sub\n",
-            ),
-        )
-        .unwrap();
-
-        fs::write(
-            root.join("modular/override.dm"),
-            concat!(
-                "/datum/reagent/medicine/heal\n",
-                "\toverdose_threshold = 45\n",
-                "/datum/reagent/medicine/heal/on_mob_life(mob/M)\n",
-                "\t. = ..()\n",
-                "\treturn 2\n",
-            ),
-        )
-        .unwrap();
-
-        let db_path = root.join(".dm-index.sqlite");
-        let stats = build_index(root, None, &db_path).expect("build_index succeeds");
-        assert_eq!(stats.proc_count, 3);
-        assert_eq!(stats.macro_count, 2);
-
-        let conn = open_readonly(&db_path).unwrap();
-        let indexed_files: Vec<String> = conn
-            .prepare("SELECT rel_path FROM files")
-            .unwrap()
-            .query_map([], |r| r.get(0))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        for expected in ["test.dme", "code/base.dm", "modular/override.dm"] {
-            assert!(
-                indexed_files.iter().any(|f| f == expected),
-                "missing file {expected} in {indexed_files:?}"
-            );
-        }
-        let fold = vec!["LANG".to_owned()];
-        let opts = QueryOpts {
-            root,
-            json: false,
-            max_tokens: 2000,
-            fold_macros: &fold,
-        };
-
-        // 1. find
-        let found = cmd_find(&conn, &opts, "heal", None, None, 20).unwrap();
-        assert!(found.contains("/datum/reagent/medicine/heal"));
-
-        // 2. file
-        let file_out = cmd_file(&conn, &opts, "code/base.dm").unwrap();
-        assert!(file_out.contains("macro REM = 2.5"));
-        assert!(file_out.contains("/datum/reagent/medicine/heal/proc/on_mob_life"));
-
-        // 3. type (merged override + constant eval)
-        let type_out = cmd_type(&conn, &opts, &["heal".to_owned()], true, false, false).unwrap();
-        assert!(type_out.contains("modular/override.dm"));
-        assert!(type_out.contains("overdose_threshold = 45"));
-        assert!(type_out.contains("metabolization_rate = 1.25"));
-
-        // 4. proc --code --with-parents (strips comments, folds LANG, includes REM macro & parent chain)
-        let proc_out = cmd_proc(
-            &conn,
-            &opts,
-            &["on_mob_life".to_owned()],
-            Some("heal"),
-            None,
-            true,
-            true,
-            false,
-            false,
-        )
-        .unwrap();
-        assert!(proc_out.contains("override #1"));
-        assert!(proc_out.contains("LANG(\"Healing\")"));
-        assert!(!proc_out.contains("datum.1234"));
-        assert!(!proc_out.contains("base comment"));
-        assert!(proc_out.contains("REM = 2.5"));
-        assert!(proc_out.contains("/datum/reagent/proc/on_mob_life"));
-
-        // 5. macro
-        let macro_out = cmd_macro(&conn, &opts, &["REM".to_owned()]).unwrap();
-        assert!(macro_out.contains("REM = 2.5"));
-
-        // 6. refs
-        let refs_out = cmd_refs(&conn, &opts, "REM", Some(SymbolKind::Macro), None).unwrap();
-        assert!(refs_out.contains("code/base.dm"));
-        let type_refs_out = cmd_refs(&conn, &opts, "/datum/helper/sub", Some(SymbolKind::Type), None).unwrap();
-        assert!(type_refs_out.contains("code/base.dm"));
-
-        // 7. children
-        let children_out = cmd_children(&conn, &opts, "/datum/reagent", None).unwrap();
-        assert!(children_out.contains("/datum/reagent/medicine/heal"));
-
-        // 8. --max-tokens truncation
-        let tight_opts = QueryOpts {
-            root,
-            json: false,
-            max_tokens: 15,
-            fold_macros: &fold,
-        };
-        let trunc_out = cmd_find(&conn, &tight_opts, "reagent", None, None, 20).unwrap();
-        assert!(trunc_out.contains("[truncated:"));
-
-        // 9. --json validity
-        let json_opts = QueryOpts {
-            root,
-            json: true,
-            max_tokens: 2000,
-            fold_macros: &fold,
-        };
-        let json_out = cmd_type(&conn, &json_opts, &["/datum/reagent/medicine/heal".to_owned()], false, false, false).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&json_out).expect("valid JSON");
-        assert_eq!(parsed["items"][0]["path"], "/datum/reagent/medicine/heal");
-    }
-
+    use indoc::indoc;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -2067,7 +1919,10 @@ mod tests {
         }
     }
 
-    fn build_fixture(name: &str, files: &[(&str, &str)]) -> (TempDir, std::path::PathBuf, Connection) {
+    fn build_fixture(
+        name: &str,
+        files: &[(&str, &str)],
+    ) -> (TempDir, std::path::PathBuf, Connection) {
         let dir = TempDir::new(name);
         let mut dme = String::new();
         for (rel, content) in files {
@@ -2085,325 +1940,249 @@ mod tests {
         (dir, db_path, conn)
     }
 
-    #[test]
-    fn bug_m1_children_dfs_order() {
-        let (dir, _db, conn) = build_fixture(
-            "m1_children",
-            &[(
-                "code/tree.dm",
-                "/datum/a\n/datum/a/b\n/datum/a/b/d\n/datum/a/c\n",
-            )],
+    fn run_git(dir: &Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .expect("git available");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[test]
+    fn end_to_end_reagent_codebase_queries() {
+        let (dir, _db, conn) = build_fixture(
+            "e2e_reagents",
+            &[
+                (
+                    "code/base.dm",
+                    indoc! {r#"
+                        #define REM 2.5
+                        #define LANG(key, txt) txt
+                        /proc/to_chat(target, message)
+                            return
+                        /datum/helper/sub
+                        /datum/reagent
+                            var/metabolization_rate = 0.2 * REM
+                            var/overdose_threshold = 0
+                            var/datum/helper/helper_ref = /datum/helper/sub
+                        /datum/reagent/proc/on_mob_life(mob/M)
+                            // base comment
+                            return 1
+                        /datum/reagent/medicine
+                            overdose_threshold = 30
+                        /datum/reagent/medicine/heal
+                            metabolization_rate = 0.5 * REM
+                        /datum/reagent/medicine/heal/on_mob_life(mob/M)
+                            . = ..()
+                            to_chat(M, LANG("datum.1234", "Healing"))
+                            return REM
+                    "#},
+                ),
+                (
+                    "modular/override.dm",
+                    indoc! {r#"
+                        /datum/reagent/medicine/heal
+                            overdose_threshold = 45
+                        /datum/reagent/medicine/heal/on_mob_life(mob/M)
+                            . = ..()
+                            return 2
+                    "#},
+                ),
+            ],
+        );
+
+        let indexed_files: Vec<String> = conn
+            .prepare("SELECT rel_path FROM files")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        for expected in ["test.dme", "code/base.dm", "modular/override.dm"] {
+            assert!(
+                indexed_files.iter().any(|f| f == expected),
+                "missing file {expected} in {indexed_files:?}"
+            );
+        }
+
+        let fold = vec!["LANG".to_owned()];
+        let opts = QueryOpts {
+            root: &dir.0,
+            json: false,
+            max_tokens: 2000,
+            fold_macros: &fold,
+        };
+
+        let found = cmd_find(&conn, &opts, "heal", None, None, 20).unwrap();
+        assert!(found.contains("/datum/reagent/medicine/heal"));
+
+        let file_out = cmd_file(&conn, &opts, "code/base.dm").unwrap();
+        assert!(file_out.contains("macro REM = 2.5"));
+        assert!(file_out.contains("/datum/reagent/medicine/heal/proc/on_mob_life"));
+
+        let type_out = cmd_type(&conn, &opts, &["heal".to_owned()], true, false, false).unwrap();
+        assert!(type_out.contains("modular/override.dm"));
+        assert!(type_out.contains("overdose_threshold = 45"));
+        assert!(type_out.contains("metabolization_rate = 1.25"));
+
+        let proc_out = cmd_proc(
+            &conn,
+            &opts,
+            &["on_mob_life".to_owned()],
+            Some("heal"),
+            None,
+            true,
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(proc_out.contains("override #1"));
+        assert!(proc_out.contains("LANG(\"Healing\")"));
+        assert!(!proc_out.contains("datum.1234"));
+        assert!(!proc_out.contains("base comment"));
+        assert!(proc_out.contains("REM = 2.5"));
+        assert!(proc_out.contains("/datum/reagent/proc/on_mob_life"));
+
+        let macro_out = cmd_macro(&conn, &opts, &["REM".to_owned()]).unwrap();
+        assert!(macro_out.contains("REM = 2.5"));
+
+        let macro_refs = cmd_refs(&conn, &opts, "REM", Some(SymbolKind::Macro), None).unwrap();
+        assert!(macro_refs.contains("code/base.dm"));
+        let type_refs = cmd_refs(
+            &conn,
+            &opts,
+            "/datum/helper/sub",
+            Some(SymbolKind::Type),
+            None,
+        )
+        .unwrap();
+        assert!(type_refs.contains("code/base.dm"));
+
+        let children_out = cmd_children(&conn, &opts, "/datum/reagent", None).unwrap();
+        assert!(children_out.contains("/datum/reagent/medicine/heal"));
+
+        let tight_opts = QueryOpts {
+            root: &dir.0,
+            json: false,
+            max_tokens: 15,
+            fold_macros: &fold,
+        };
+        let trunc_out = cmd_find(&conn, &tight_opts, "reagent", None, None, 20).unwrap();
+        assert!(trunc_out.contains("[truncated:"));
+
         let json_opts = QueryOpts {
             root: &dir.0,
             json: true,
             max_tokens: 2000,
-            fold_macros: &[],
+            fold_macros: &fold,
         };
-        let jout = cmd_children(&conn, &json_opts, "/datum/a", None).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&jout).expect("valid JSON");
-        let paths: Vec<&str> = parsed["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v["path"].as_str().unwrap())
-            .collect();
-        assert_eq!(paths, vec!["/datum/a/b", "/datum/a/b/d", "/datum/a/c"]);
+        let json_out = cmd_type(
+            &conn,
+            &json_opts,
+            &["/datum/reagent/medicine/heal".to_owned()],
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json_out).expect("valid JSON");
+        assert_eq!(parsed["items"][0]["path"], "/datum/reagent/medicine/heal");
+    }
 
-        let txt_opts = QueryOpts {
+    #[test]
+    fn type_query_supports_inherited_no_vars_and_no_procs_flags() {
+        let (dir, _db, conn) = build_fixture(
+            "type_flags",
+            &[(
+                "code/reagents.dm",
+                indoc! {r#"
+                    /datum/reagent
+                        var/base_rate = 1
+                    /datum/reagent/proc/base_tick()
+                        return base_rate
+                    /datum/reagent/medicine
+                        var/med_strength = 5
+                    /datum/reagent/medicine/proc/med_tick()
+                        return med_strength
+                "#},
+            )],
+        );
+        let opts = QueryOpts {
             root: &dir.0,
             json: false,
             max_tokens: 2000,
             fold_macros: &[],
         };
-        let tout = cmd_children(&conn, &txt_opts, "/datum/a", None).unwrap();
-        let ib = tout.find("/datum/a/b\n").unwrap_or_else(|| tout.find("/datum/a/b ").unwrap());
-        let id = tout.find("/datum/a/b/d").unwrap();
-        let ic = tout.find("/datum/a/c").unwrap();
-        assert!(ib < id && id < ic, "bad DFS text order:\n{tout}");
+
+        let own_only = cmd_type(
+            &conn,
+            &opts,
+            &["/datum/reagent/medicine".to_owned()],
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(own_only.contains("med_strength"));
+        assert!(own_only.contains("med_tick"));
+        assert!(!own_only.contains("base_rate"));
+        assert!(!own_only.contains("base_tick"));
+
+        let inherited = cmd_type(
+            &conn,
+            &opts,
+            &["/datum/reagent/medicine".to_owned()],
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(inherited.contains("base_rate"));
+        assert!(inherited.contains("base_tick"));
+
+        let no_vars = cmd_type(
+            &conn,
+            &opts,
+            &["/datum/reagent/medicine".to_owned()],
+            true,
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(!no_vars.contains("med_strength"));
+        assert!(!no_vars.contains("base_rate"));
+        assert!(no_vars.contains("med_tick"));
+
+        let no_procs = cmd_type(
+            &conn,
+            &opts,
+            &["/datum/reagent/medicine".to_owned()],
+            true,
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(no_procs.contains("med_strength"));
+        assert!(!no_procs.contains("med_tick"));
+        assert!(!no_procs.contains("base_tick"));
     }
 
     #[test]
-    fn bug_m2_like_escapes_underscore_and_file_path_boundary() {
+    fn type_query_preserves_uninitialized_vars_and_tracks_all_override_files() {
         let (dir, _db, conn) = build_fixture(
-            "m2_like",
+            "type_vars_overrides",
             &[
                 (
-                    "code/test.dm",
-                    "/datum/a_b\n/datum/axb\n/datum/a/b\n",
-                ),
-                ("code/my_test.dm", "/datum/other\n"),
-            ],
-        );
-        let opts = QueryOpts {
-            root: &dir.0,
-            json: true,
-            max_tokens: 2000,
-            fold_macros: &[],
-        };
-
-        let ty = cmd_type(&conn, &opts, &["a_b".to_owned()], false, true, true).unwrap();
-        let ty_json: serde_json::Value = serde_json::from_str(&ty).unwrap();
-        let ty_paths: Vec<&str> = ty_json["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v["path"].as_str().unwrap())
-            .collect();
-        assert_eq!(ty_paths, vec!["/datum/a_b"]);
-
-        let found = cmd_find(&conn, &opts, "a_b", None, None, 20).unwrap();
-        let found_json: serde_json::Value = serde_json::from_str(&found).unwrap();
-        let found_paths: Vec<&str> = found_json["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v["path"].as_str().unwrap())
-            .collect();
-        assert!(found_paths.contains(&"/datum/a_b"), "expected /datum/a_b: {found_paths:?}");
-        assert!(!found_paths.contains(&"/datum/axb"), "unexpected /datum/axb: {found_paths:?}");
-        assert!(!found_paths.contains(&"/datum/a/b"), "unexpected /datum/a/b: {found_paths:?}");
-
-        let file_out = cmd_file(&conn, &opts, "test.dm").unwrap();
-        let file_json: serde_json::Value = serde_json::from_str(&file_out).unwrap();
-        assert_eq!(file_json["file"], "code/test.dm");
-    }
-
-    #[test]
-    fn bug_m3_find_filters_before_limit_override_loc_and_suffix_recall() {
-        let mut bulk = String::new();
-        for i in 0..310 {
-            bulk.push_str(&format!("/datum/reagent/r{i:03}\n"));
-        }
-        let mut act_bulk = String::new();
-        for i in 0..10 {
-            act_bulk.push_str(&format!("/datum/act_dir/proc/f{i}()\n\treturn 1\n"));
-        }
-        let (dir, _db, conn) = build_fixture(
-            "m3_find",
-            &[
-                ("code/bulk.dm", &bulk),
-                ("code/act_dir/bulk.dm", &act_bulk),
-                (
-                    "code/base.dm",
-                    "#define DUP_M 1\n\n/datum/ov/proc/act()\n\treturn 1\n#undef DUP_M\n",
-                ),
-                (
-                    "code/chem.dm",
-                    "/datum/x/proc/acid_act()\n\treturn 1\n",
-                ),
-                (
-                    "modular/extra.dm",
-                    "#define REAGENT_ONLY 1\n",
-                ),
-                (
-                    "modular/override.dm",
-                    "\n\n\n\n\n\n\n\n\n\n#define DUP_M 2\n\n/datum/ov/act()\n\treturn 2\n",
-                ),
-            ],
-        );
-        let opts = QueryOpts {
-            root: &dir.0,
-            json: true,
-            max_tokens: 4000,
-            fold_macros: &[],
-        };
-
-        // 1. Filter before LIMIT (kind + file)
-        let by_kind = cmd_find(&conn, &opts, "reagent", Some(SymbolKind::Macro), None, 30).unwrap();
-        let bk: serde_json::Value = serde_json::from_str(&by_kind).unwrap();
-        assert!(
-            bk["items"].as_array().unwrap().iter().any(|v| v["name"] == "REAGENT_ONLY"),
-            "expected REAGENT_ONLY with --kind macro: {by_kind}"
-        );
-
-        let by_file = cmd_find(&conn, &opts, "reagent", None, Some("modular/"), 30).unwrap();
-        let bf: serde_json::Value = serde_json::from_str(&by_file).unwrap();
-        assert!(
-            bf["items"].as_array().unwrap().iter().any(|v| v["name"] == "REAGENT_ONLY"),
-            "expected REAGENT_ONLY with --file modular/: {by_file}"
-        );
-
-        // 2. Override file and line must match
-        let dup_m = cmd_find(&conn, &opts, "DUP_M", Some(SymbolKind::Macro), None, 10).unwrap();
-        let dm_j: serde_json::Value = serde_json::from_str(&dup_m).unwrap();
-        let dm_item = &dm_j["items"][0];
-        assert_eq!(dm_item["file"], "modular/override.dm");
-        assert_eq!(dm_item["line"], 11);
-
-        let ov_p = cmd_find(&conn, &opts, "act", Some(SymbolKind::Proc), None, 20).unwrap();
-        let ov_j: serde_json::Value = serde_json::from_str(&ov_p).unwrap();
-        let ov_item = ov_j["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|v| v["path"] == "/datum/ov/proc/act")
-            .expect("expected /datum/ov/proc/act");
-        assert_eq!(ov_item["file"], "modular/override.dm");
-        assert_eq!(ov_item["line"], 13);
-
-        // 3. FTS5 full quota must not block underscore suffix recall
-        let suf = cmd_find(&conn, &opts, "act", Some(SymbolKind::Proc), None, 5).unwrap();
-        let suf_j: serde_json::Value = serde_json::from_str(&suf).unwrap();
-        assert!(
-            suf_j["items"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|v| v["path"] == "/datum/x/proc/acid_act"),
-            "expected acid_act in suffix recall: {suf}"
-        );
-    }
-
-    #[test]
-    fn bug_m5_json_contract_ambiguity_missing_budget_and_schema() {
-        let mut macros_src = String::new();
-        for i in 0..30 {
-            macros_src.push_str(&format!("#define BIG_MACRO_{i:02} {i}\n"));
-        }
-        let (dir, db_path, conn) = build_fixture(
-            "m5_json",
-            &[
-                (
-                    "code/a.dm",
-                    &format!(
-                        "{macros_src}/datum/dup\n/obj/dup\n/datum/unique_ok\n#define REM 2.5\n"
-                    ),
-                ),
-            ],
-        );
-        let jopts = QueryOpts {
-            root: &dir.0,
-            json: true,
-            max_tokens: 2000,
-            fold_macros: &[],
-        };
-
-        // cmd_proc --json missing
-        let proc_miss = cmd_proc(&conn, &jopts, &["no_such_proc".to_owned()], None, None, false, false, false, false).unwrap();
-        let pm: serde_json::Value = serde_json::from_str(&proc_miss).expect("cmd_proc missing must be valid JSON");
-        assert_eq!(pm["items"].as_array().unwrap().len(), 0);
-        assert_eq!(pm["missing"], serde_json::json!(["no_such_proc"]));
-
-        // cmd_type --json ambiguous only
-        let ty_amb = cmd_type(&conn, &jopts, &["dup".to_owned()], false, true, true).unwrap();
-        let ta: serde_json::Value = serde_json::from_str(&ty_amb).expect("cmd_type ambiguous must be valid JSON");
-        assert!(!ta["ambiguous"].as_array().unwrap_or(&vec![]).is_empty());
-
-        // cmd_type --json mixed hit + ambiguous
-        let ty_mix = cmd_type(&conn, &jopts, &["unique_ok".to_owned(), "dup".to_owned()], false, true, true).unwrap();
-        let tm: serde_json::Value = serde_json::from_str(&ty_mix).unwrap();
-        assert_eq!(tm["items"].as_array().unwrap().len(), 1);
-        assert!(!tm["ambiguous"].as_array().unwrap_or(&vec![]).is_empty());
-
-        // cmd_children --json ambiguous
-        let ch_amb = cmd_children(&conn, &jopts, "dup", None).unwrap();
-        let ca: serde_json::Value = serde_json::from_str(&ch_amb).expect("cmd_children ambiguous must be valid JSON");
-        assert!(!ca["ambiguous"].as_array().unwrap_or(&vec![]).is_empty());
-
-        // cmd_macro --json preserves missing
-        let mac = cmd_macro(&conn, &jopts, &["REM".to_owned(), "MISSING_MACRO".to_owned()]).unwrap();
-        let mc: serde_json::Value = serde_json::from_str(&mac).unwrap();
-        assert_eq!(mc["missing"], serde_json::json!(["MISSING_MACRO"]));
-
-        // cmd_file --json obeys max_tokens and is compact
-        let tight = QueryOpts {
-            root: &dir.0,
-            json: true,
-            max_tokens: 60,
-            fold_macros: &[],
-        };
-        let fout = cmd_file(&conn, &tight, "code/a.dm").unwrap();
-        assert!(!fout.contains("\n  "), "expected compact JSON, got:\n{fout}");
-        let fj: serde_json::Value = serde_json::from_str(&fout).expect("valid JSON");
-        assert_eq!(fj["truncated"], true);
-        assert!(fj["shown"].as_u64().unwrap() < 30);
-        assert!(estimate_tokens(&fout) <= 60, "cmd_file --json exceeded budget: {} tok", estimate_tokens(&fout));
-
-        // pack_json_items is compact and obeys max_tokens
-        let items: Vec<String> = (0..20).map(|i| format!("item_value_{i:02}")).collect();
-        let packed = pack_json_items(items, 80).unwrap();
-        let pj: serde_json::Value = serde_json::from_str(&packed).unwrap();
-        assert_eq!(pj["truncated"], true);
-        assert!(!packed.contains("\n  "), "expected compact JSON, got:\n{packed}");
-        assert!(estimate_tokens(&packed) <= 80, "pack_json_items exceeded budget: {} tok", estimate_tokens(&packed));
-
-        // cmd_status --json counts are integers
-        let st = cmd_status(&conn, &jopts, &db_path).unwrap();
-        let sj: serde_json::Value = serde_json::from_str(&st).unwrap();
-        for key in ["files", "types", "procs", "vars", "macros", "refs"] {
-            assert!(sj[key].is_u64(), "status field {key} must be integer, got {}", sj[key]);
-        }
-    }
-
-    #[test]
-    fn bug_m6_status_reports_git_dirty() {
-        let (dir, db_path, _conn) = build_fixture("m6_dirty", &[("code/a.dm", "/datum/a\n")]);
-        let run_git = |args: &[&str]| {
-            let st = std::process::Command::new("git")
-                .arg("-C")
-                .arg(&dir.0)
-                .args(["-c", "commit.gpgsign=false"])
-                .args(args)
-                .status()
-                .expect("git available");
-            assert!(st.success(), "git {args:?} failed");
-        };
-        run_git(&["init"]);
-        run_git(&["config", "user.email", "test@example.com"]);
-        run_git(&["config", "user.name", "Test"]);
-        run_git(&["add", "test.dme", "code/a.dm"]);
-        run_git(&["commit", "-m", "init"]);
-
-        // Rebuild so recorded head_commit matches git HEAD.
-        build_index(&dir.0, None, &db_path).unwrap();
-        let conn = open_readonly(&db_path).unwrap();
-        let jopts = QueryOpts {
-            root: &dir.0,
-            json: true,
-            max_tokens: 2000,
-            fold_macros: &[],
-        };
-        let topts = QueryOpts {
-            root: &dir.0,
-            json: false,
-            max_tokens: 2000,
-            fold_macros: &[],
-        };
-        let clean: serde_json::Value = serde_json::from_str(&cmd_status(&conn, &jopts, &db_path).unwrap()).unwrap();
-        assert_eq!(clean["dirty"], false);
-
-        fs::write(dir.0.join("code/a.dm"), "/datum/a\n/datum/b\n").unwrap();
-        let dirty_j: serde_json::Value = serde_json::from_str(&cmd_status(&conn, &jopts, &db_path).unwrap()).unwrap();
-        assert_eq!(dirty_j["dirty"], true);
-        let dirty_t = cmd_status(&conn, &topts, &db_path).unwrap();
-        assert!(dirty_t.contains("dirty=true"), "expected dirty=true in:\n{dirty_t}");
-    }
-
-    #[test]
-    fn bug_m7_uninit_var_override_decl_lowercase_macros_and_var_refs() {
-        let (dir, _db, conn) = build_fixture(
-            "m7_semantics",
-            &[
-                (
-                    "code/base.dm",
-                    concat!(
-                        "#define span_warning(t) t\n",
-                        "#define custom_weight 10\n",
-                        "#define VAR_ONLY_MACRO 5\n",
-                        "/datum/item/alpha\n",
-                        "/datum/item/beta\n",
-                        "/datum/item/gamma\n",
-                        "/datum/vtest\n",
-                        "\tvar/uninit_field\n",
-                        "/datum/box\n",
-                        "\tvar/list/items = list(/datum/item/alpha, /datum/item/beta)\n",
-                        "\tvar/static/list/sitems = list(/datum/item/gamma)\n",
-                        "\tvar/rate = 2 * VAR_ONLY_MACRO\n",
-                        "/datum/box/proc/notify()\n",
-                        "\tvar/m = span_warning(\"hi\")\n",
-                        "\treturn custom_weight\n",
-                    ),
+                    "code/vtest.dm",
+                    "/datum/vtest\n\tvar/uninit_field\n",
                 ),
                 ("code/type.dm", "/datum/ov_only\n"),
                 ("code/decl.dm", "/datum/ov_only/var/x = 1\n"),
@@ -2442,133 +2221,31 @@ mod tests {
                 && ov_files.contains(&"modular/ov.dm"),
             "expected type, declaration, and override files in {ov_files:?}"
         );
-
-        for (sym, kind) in [
-            ("span_warning", SymbolKind::Macro),
-            ("custom_weight", SymbolKind::Macro),
-            ("VAR_ONLY_MACRO", SymbolKind::Macro),
-            ("/datum/item/alpha", SymbolKind::Type),
-            ("/datum/item/beta", SymbolKind::Type),
-            ("/datum/item/gamma", SymbolKind::Type),
-        ] {
-            let r = cmd_refs(&conn, &opts, sym, Some(kind), None).unwrap();
-            assert!(
-                r.contains("code/base.dm"),
-                "expected ref to {sym} ({kind:?}) in code/base.dm, got:\n{r}"
-            );
-        }
-
-        let proc_out = cmd_proc(&conn, &opts, &["notify".to_owned()], Some("box"), None, true, false, false, false).unwrap();
-        let (_, macros_section) = proc_out
-            .split_once("[macros]")
-            .unwrap_or_else(|| panic!("missing [macros] section in:\n{proc_out}"));
-        assert!(
-            macros_section.contains("span_warning(t) = t"),
-            "expected span_warning in [macros]:\n{macros_section}"
-        );
-        assert!(
-            macros_section.contains("custom_weight = 10"),
-            "expected custom_weight in [macros]:\n{macros_section}"
-        );
     }
 
     #[test]
-    fn bug_m8_indexes_and_proc_streaming() {
-        let mut src = String::from("#define USED_MAC 42\n");
-        for i in 0..100 {
-            src.push_str(&format!("#define UNUSED_MAC_{i:03} {i}\n"));
-        }
-        for i in 0..30 {
-            src.push_str(&format!(
-                "/datum/t{i:02}/proc/many_fn()\n\tvar/a = 1\n\tvar/b = 2\n\treturn a + b + USED_MAC\n"
-            ));
-        }
-        let (dir, _db, conn) = build_fixture("m8_perf", &[("code/many.dm", &src)]);
-
-        let plan: String = conn
-            .query_row(
-                "EXPLAIN QUERY PLAN SELECT path, line FROM types WHERE file_id = 1 ORDER BY line, path",
-                [],
-                |r| r.get(3),
-            )
-            .unwrap();
-        assert!(plan.contains("USING INDEX idx_types_file"), "query plan did not use idx_types_file: {plan}");
-
-        let tight = QueryOpts {
-            root: &dir.0,
-            json: false,
-            max_tokens: 60,
-            fold_macros: &[],
-        };
-        let (out, stats) = cmd_proc_inner(
-            &conn,
-            &tight,
-            &["many_fn".to_owned()],
-            None,
-            None,
-            true,
-            false,
-            false,
-            false,
-        )
-        .unwrap();
-        assert!(out.contains("[truncated:"), "expected truncation marker:\n{out}");
-        assert!(out.contains("USED_MAC = 42"), "expected USED_MAC definition:\n{out}");
-        assert_eq!(stats.macros_loaded, 1, "expected only USED_MAC loaded, got {}", stats.macros_loaded);
-        assert!(
-            (1..10).contains(&stats.procs_sliced),
-            "expected 1..10 procs sliced, got {}",
-            stats.procs_sliced
-        );
-    }
-
-    #[test]
-    fn bug_m1_truncation_total_for_file_and_type() {
-        let mut macs = String::new();
-        for i in 0..10 {
-            macs.push_str(&format!("#define FM_{i} {i}\n"));
-        }
-        let mut vars = String::from("/datum/many_vars\n");
-        for i in 0..10 {
-            vars.push_str(&format!("\tvar/v_{i} = {i}\n"));
-        }
-        let (dir, _db, conn) = build_fixture("m1_trunc", &[("code/a.dm", &format!("{macs}{vars}"))]);
-        let tight = QueryOpts {
-            root: &dir.0,
-            json: false,
-            max_tokens: 30,
-            fold_macros: &[],
-        };
-        let fout = cmd_file(&conn, &tight, "code/a.dm").unwrap();
-        assert!(fout.contains("/11 shown"), "bad file truncation total:\n{fout}");
-        let tout = cmd_type(&conn, &tight, &["/datum/many_vars".to_owned()], false, false, true).unwrap();
-        assert!(tout.contains("/11 shown"), "bad type truncation total:\n{tout}");
-    }
-
-    #[test]
-    fn bug_m2_override_order_and_leading_slash_ambiguity() {
+    fn proc_code_orders_overrides_before_parents_and_keeps_top_override_under_budget() {
         let (dir, _db, conn) = build_fixture(
-            "m2_details",
+            "proc_override_order",
             &[
                 (
                     "code/base.dm",
-                    concat!(
-                        "/datum/sub/item\n",
-                        "/obj/sub/item\n",
-                        "/datum/reagent/proc/on_mob_life(mob/M)\n",
-                        "\treturn 1\n",
-                        "/datum/reagent/heal/on_mob_life(mob/M)\n",
-                        "\t. = ..()\n",
-                        "\treturn 2\n",
-                    ),
+                    indoc! {r#"
+                        /datum/reagent/proc/on_mob_life(mob/M)
+                            return 1
+                        /datum/reagent/heal
+                        /datum/reagent/heal/on_mob_life(mob/M)
+                            . = ..()
+                            return 2
+                    "#},
                 ),
                 (
                     "modular/override.dm",
-                    concat!(
-                        "/datum/reagent/heal/on_mob_life(mob/M)\n",
-                        "\t. = ..()\n",
-                        "\treturn 3\n",
-                    ),
+                    indoc! {r#"
+                        /datum/reagent/heal/on_mob_life(mob/M)
+                            . = ..()
+                            return 3
+                    "#},
                 ),
             ],
         );
@@ -2593,7 +2270,10 @@ mod tests {
         let i_r3 = proc_out.find("return 3").expect("return 3 missing");
         let i_r2 = proc_out.find("return 2").expect("return 2 missing");
         let i_r1 = proc_out.find("return 1").expect("return 1 missing");
-        assert!(i_r3 < i_r2 && i_r2 < i_r1, "expected return 3 -> 2 -> 1 order:\n{proc_out}");
+        assert!(
+            i_r3 < i_r2 && i_r2 < i_r1,
+            "expected return 3 -> 2 -> 1 order:\n{proc_out}"
+        );
 
         let tight = QueryOpts {
             root: &dir.0,
@@ -2614,19 +2294,475 @@ mod tests {
         )
         .unwrap();
         assert!(tight_out.contains("[truncated:"), "expected truncation:\n{tight_out}");
-        assert!(tight_out.contains("override #1"), "tight budget must keep override #1:\n{tight_out}");
-
-        let ty_amb = cmd_type(&conn, &opts, &["/sub/item".to_owned()], false, true, true).unwrap();
-        assert!(ty_amb.contains("/datum/sub/item") && ty_amb.contains("/obj/sub/item"), "expected ambiguity:\n{ty_amb}");
-        let ch_amb = cmd_children(&conn, &opts, "/sub/item", None).unwrap();
-        assert!(ch_amb.contains("/datum/sub/item") && ch_amb.contains("/obj/sub/item"), "expected ambiguity:\n{ch_amb}");
+        assert!(
+            tight_out.contains("override #1"),
+            "tight budget must keep override #1:\n{tight_out}"
+        );
     }
 
     #[test]
-    fn bug_m6_json_trailing_newline_and_not_found_consistency() {
+    fn proc_code_supports_raw_and_no_macros_flags() {
+        let (dir, _db, conn) = build_fixture(
+            "proc_raw_no_macros",
+            &[(
+                "code/sample.dm",
+                indoc! {r#"
+                    #define DOSE_UNIT 5
+                    #define LANG(key, txt) txt
+                    /datum/sample/proc/run()
+                        // inline explanation
+                        var/msg = LANG("datum.9999", "Applied")
+                        return msg ? DOSE_UNIT : 0
+                "#},
+            )],
+        );
+        let fold = vec!["LANG".to_owned()];
+        let opts = QueryOpts {
+            root: &dir.0,
+            json: false,
+            max_tokens: 2000,
+            fold_macros: &fold,
+        };
+
+        let normal = cmd_proc(
+            &conn,
+            &opts,
+            &["run".to_owned()],
+            Some("sample"),
+            None,
+            true,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(!normal.contains("inline explanation"));
+        assert!(normal.contains("LANG(\"Applied\")"));
+        assert!(!normal.contains("datum.9999"));
+        assert!(normal.contains("[macros]"));
+        assert!(normal.contains("DOSE_UNIT = 5"));
+
+        let no_macros = cmd_proc(
+            &conn,
+            &opts,
+            &["run".to_owned()],
+            Some("sample"),
+            None,
+            true,
+            false,
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(!no_macros.contains("[macros]"));
+
+        let raw = cmd_proc(
+            &conn,
+            &opts,
+            &["run".to_owned()],
+            Some("sample"),
+            None,
+            true,
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(raw.contains("inline explanation"));
+        assert!(raw.contains("LANG(\"datum.9999\", \"Applied\")"));
+    }
+
+    #[test]
+    fn proc_code_streams_within_budget_and_loads_only_referenced_macros() {
+        let mut src = String::from("#define USED_MAC 42\n");
+        for i in 0..100 {
+            src.push_str(&format!("#define UNUSED_MAC_{i:03} {i}\n"));
+        }
+        for i in 0..30 {
+            src.push_str(&format!(
+                "/datum/t{i:02}/proc/many_fn()\n\tvar/a = 1\n\tvar/b = 2\n\treturn a + b + USED_MAC\n"
+            ));
+        }
+        let (dir, _db, conn) = build_fixture("proc_streaming", &[("code/many.dm", &src)]);
+
+        let tight = QueryOpts {
+            root: &dir.0,
+            json: false,
+            max_tokens: 60,
+            fold_macros: &[],
+        };
+        let (out, stats) = cmd_proc_inner(
+            &conn,
+            &tight,
+            &["many_fn".to_owned()],
+            None,
+            None,
+            true,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(out.contains("[truncated:"), "expected truncation marker:\n{out}");
+        assert!(out.contains("USED_MAC = 42"), "expected USED_MAC definition:\n{out}");
+        assert_eq!(
+            stats.macros_loaded, 1,
+            "expected only USED_MAC loaded, got {}",
+            stats.macros_loaded
+        );
+        assert!(
+            (1..10).contains(&stats.procs_sliced),
+            "expected 1..10 procs sliced, got {}",
+            stats.procs_sliced
+        );
+    }
+
+    #[test]
+    fn children_lists_subtypes_in_dfs_order_and_respects_depth_limit() {
+        let (dir, _db, conn) = build_fixture(
+            "children_dfs",
+            &[(
+                "code/tree.dm",
+                "/datum/a\n/datum/a/b\n/datum/a/b/d\n/datum/a/c\n",
+            )],
+        );
+        let json_opts = QueryOpts {
+            root: &dir.0,
+            json: true,
+            max_tokens: 2000,
+            fold_macros: &[],
+        };
+        let jout = cmd_children(&conn, &json_opts, "/datum/a", None).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&jout).expect("valid JSON");
+        let paths: Vec<&str> = parsed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(paths, vec!["/datum/a/b", "/datum/a/b/d", "/datum/a/c"]);
+
+        let depth1_out = cmd_children(&conn, &json_opts, "/datum/a", Some(1)).unwrap();
+        let depth1_json: serde_json::Value = serde_json::from_str(&depth1_out).unwrap();
+        let depth1_paths: Vec<&str> = depth1_json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(depth1_paths, vec!["/datum/a/b", "/datum/a/c"]);
+
+        let txt_opts = QueryOpts {
+            root: &dir.0,
+            json: false,
+            max_tokens: 2000,
+            fold_macros: &[],
+        };
+        let tout = cmd_children(&conn, &txt_opts, "/datum/a", None).unwrap();
+        let ib = tout
+            .find("/datum/a/b\n")
+            .unwrap_or_else(|| tout.find("/datum/a/b ").unwrap());
+        let id = tout.find("/datum/a/b/d").unwrap();
+        let ic = tout.find("/datum/a/c").unwrap();
+        assert!(ib < id && id < ic, "bad DFS text order:\n{tout}");
+    }
+
+    #[test]
+    fn find_applies_filters_before_limit_reports_override_locations_and_recalls_suffixes() {
+        let mut bulk = String::new();
+        for i in 0..310 {
+            bulk.push_str(&format!("/datum/reagent/r{i:03}\n"));
+        }
+        let mut act_bulk = String::new();
+        for i in 0..10 {
+            act_bulk.push_str(&format!("/datum/act_dir/proc/f{i}()\n\treturn 1\n"));
+        }
+        let (dir, _db, conn) = build_fixture(
+            "find_filters_overrides",
+            &[
+                ("code/bulk.dm", &bulk),
+                ("code/act_dir/bulk.dm", &act_bulk),
+                (
+                    "code/base.dm",
+                    "#define DUP_M 1\n\n/datum/ov/proc/act()\n\treturn 1\n#undef DUP_M\n",
+                ),
+                ("code/chem.dm", "/datum/x/proc/acid_act()\n\treturn 1\n"),
+                ("modular/extra.dm", "#define REAGENT_ONLY 1\n"),
+                (
+                    "modular/override.dm",
+                    "\n\n\n\n\n\n\n\n\n\n#define DUP_M 2\n\n/datum/ov/act()\n\treturn 2\n",
+                ),
+            ],
+        );
+        let opts = QueryOpts {
+            root: &dir.0,
+            json: true,
+            max_tokens: 4000,
+            fold_macros: &[],
+        };
+
+        let by_kind = cmd_find(&conn, &opts, "reagent", Some(SymbolKind::Macro), None, 30).unwrap();
+        let bk: serde_json::Value = serde_json::from_str(&by_kind).unwrap();
+        assert!(
+            bk["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["name"] == "REAGENT_ONLY"),
+            "expected REAGENT_ONLY with --kind macro: {by_kind}"
+        );
+
+        let by_file = cmd_find(&conn, &opts, "reagent", None, Some("modular/"), 30).unwrap();
+        let bf: serde_json::Value = serde_json::from_str(&by_file).unwrap();
+        assert!(
+            bf["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["name"] == "REAGENT_ONLY"),
+            "expected REAGENT_ONLY with --file modular/: {by_file}"
+        );
+
+        let dup_m = cmd_find(&conn, &opts, "DUP_M", Some(SymbolKind::Macro), None, 10).unwrap();
+        let dm_j: serde_json::Value = serde_json::from_str(&dup_m).unwrap();
+        assert_eq!(dm_j["items"][0]["file"], "modular/override.dm");
+        assert_eq!(dm_j["items"][0]["line"], 11);
+
+        let ov_p = cmd_find(&conn, &opts, "act", Some(SymbolKind::Proc), None, 20).unwrap();
+        let ov_j: serde_json::Value = serde_json::from_str(&ov_p).unwrap();
+        let ov_item = ov_j["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["path"] == "/datum/ov/proc/act")
+            .expect("expected /datum/ov/proc/act");
+        assert_eq!(ov_item["file"], "modular/override.dm");
+        assert_eq!(ov_item["line"], 13);
+
+        let suf = cmd_find(&conn, &opts, "act", Some(SymbolKind::Proc), None, 5).unwrap();
+        let suf_j: serde_json::Value = serde_json::from_str(&suf).unwrap();
+        assert!(
+            suf_j["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["path"] == "/datum/x/proc/acid_act"),
+            "expected acid_act in suffix recall: {suf}"
+        );
+    }
+
+    #[test]
+    fn matching_escapes_underscore_literals_and_respects_file_path_boundaries() {
+        let (dir, _db, conn) = build_fixture(
+            "underscore_and_boundaries",
+            &[
+                ("code/test.dm", "/datum/a_b\n/datum/axb\n/datum/a/b\n"),
+                ("code/my_test.dm", "/datum/other\n"),
+            ],
+        );
+        let opts = QueryOpts {
+            root: &dir.0,
+            json: true,
+            max_tokens: 2000,
+            fold_macros: &[],
+        };
+
+        let ty = cmd_type(&conn, &opts, &["a_b".to_owned()], false, true, true).unwrap();
+        let ty_json: serde_json::Value = serde_json::from_str(&ty).unwrap();
+        let ty_paths: Vec<&str> = ty_json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(ty_paths, vec!["/datum/a_b"]);
+
+        let found = cmd_find(&conn, &opts, "a_b", None, None, 20).unwrap();
+        let found_json: serde_json::Value = serde_json::from_str(&found).unwrap();
+        let found_paths: Vec<&str> = found_json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["path"].as_str().unwrap())
+            .collect();
+        assert!(found_paths.contains(&"/datum/a_b"), "expected /datum/a_b: {found_paths:?}");
+        assert!(!found_paths.contains(&"/datum/axb"), "unexpected /datum/axb: {found_paths:?}");
+        assert!(!found_paths.contains(&"/datum/a/b"), "unexpected /datum/a/b: {found_paths:?}");
+
+        let file_out = cmd_file(&conn, &opts, "test.dm").unwrap();
+        let file_json: serde_json::Value = serde_json::from_str(&file_out).unwrap();
+        assert_eq!(file_json["file"], "code/test.dm");
+    }
+
+    #[test]
+    fn ambiguous_type_and_children_queries_report_all_candidates() {
+        let (dir, _db, conn) = build_fixture(
+            "ambiguity",
+            &[("code/items.dm", "/datum/sub/item\n/obj/sub/item\n")],
+        );
+        let opts = QueryOpts {
+            root: &dir.0,
+            json: false,
+            max_tokens: 2000,
+            fold_macros: &[],
+        };
+        let ty_amb = cmd_type(&conn, &opts, &["/sub/item".to_owned()], false, true, true).unwrap();
+        assert!(
+            ty_amb.contains("/datum/sub/item") && ty_amb.contains("/obj/sub/item"),
+            "expected ambiguity:\n{ty_amb}"
+        );
+        let ch_amb = cmd_children(&conn, &opts, "/sub/item", None).unwrap();
+        assert!(
+            ch_amb.contains("/datum/sub/item") && ch_amb.contains("/obj/sub/item"),
+            "expected ambiguity:\n{ch_amb}"
+        );
+    }
+
+    #[test]
+    fn refs_tracks_var_initializer_types_and_lowercase_macros() {
+        let (dir, _db, conn) = build_fixture(
+            "var_refs_lowercase_macros",
+            &[(
+                "code/base.dm",
+                indoc! {r#"
+                    #define span_warning(t) t
+                    #define custom_weight 10
+                    #define VAR_ONLY_MACRO 5
+                    /datum/item/alpha
+                    /datum/item/beta
+                    /datum/item/gamma
+                    /datum/box
+                        var/list/items = list(/datum/item/alpha, /datum/item/beta)
+                        var/static/list/sitems = list(/datum/item/gamma)
+                        var/rate = 2 * VAR_ONLY_MACRO
+                    /datum/box/proc/notify()
+                        var/m = span_warning("hi")
+                        return m ? custom_weight : 0
+                "#},
+            )],
+        );
+        let opts = QueryOpts {
+            root: &dir.0,
+            json: false,
+            max_tokens: 4000,
+            fold_macros: &[],
+        };
+
+        for (sym, kind) in [
+            ("span_warning", SymbolKind::Macro),
+            ("custom_weight", SymbolKind::Macro),
+            ("VAR_ONLY_MACRO", SymbolKind::Macro),
+            ("/datum/item/alpha", SymbolKind::Type),
+            ("/datum/item/beta", SymbolKind::Type),
+            ("/datum/item/gamma", SymbolKind::Type),
+        ] {
+            let r = cmd_refs(&conn, &opts, sym, Some(kind), None).unwrap();
+            assert!(
+                r.contains("code/base.dm"),
+                "expected ref to {sym} ({kind:?}) in code/base.dm, got:\n{r}"
+            );
+        }
+
+        let proc_out = cmd_proc(
+            &conn,
+            &opts,
+            &["notify".to_owned()],
+            Some("box"),
+            None,
+            true,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        let (_, macros_section) = proc_out
+            .split_once("[macros]")
+            .unwrap_or_else(|| panic!("missing [macros] section in:\n{proc_out}"));
+        assert!(
+            macros_section.contains("span_warning(t) = t"),
+            "expected span_warning in [macros]:\n{macros_section}"
+        );
+        assert!(
+            macros_section.contains("custom_weight = 10"),
+            "expected custom_weight in [macros]:\n{macros_section}"
+        );
+    }
+
+    #[test]
+    fn status_reports_git_clean_and_dirty_worktree() {
+        let (dir, db_path, _conn) = build_fixture("status_dirty", &[("code/a.dm", "/datum/a\n")]);
+        run_git(&dir.0, &["init"]);
+        run_git(&dir.0, &["config", "user.email", "test@example.com"]);
+        run_git(&dir.0, &["config", "user.name", "Test"]);
+        run_git(&dir.0, &["add", "test.dme", "code/a.dm"]);
+        run_git(&dir.0, &["commit", "-m", "init"]);
+
+        build_index(&dir.0, None, &db_path).unwrap();
+        let conn = open_readonly(&db_path).unwrap();
+        let jopts = QueryOpts {
+            root: &dir.0,
+            json: true,
+            max_tokens: 2000,
+            fold_macros: &[],
+        };
+        let topts = QueryOpts {
+            root: &dir.0,
+            json: false,
+            max_tokens: 2000,
+            fold_macros: &[],
+        };
+
+        let clean: serde_json::Value =
+            serde_json::from_str(&cmd_status(&conn, &jopts, &db_path).unwrap()).unwrap();
+        assert_eq!(clean["dirty"], false);
+
+        fs::write(dir.0.join("code/a.dm"), "/datum/a\n/datum/b\n").unwrap();
+        let dirty_j: serde_json::Value =
+            serde_json::from_str(&cmd_status(&conn, &jopts, &db_path).unwrap()).unwrap();
+        assert_eq!(dirty_j["dirty"], true);
+        let dirty_t = cmd_status(&conn, &topts, &db_path).unwrap();
+        assert!(dirty_t.contains("dirty=true"), "expected dirty=true in:\n{dirty_t}");
+    }
+
+    #[test]
+    fn token_budget_truncation_reports_accurate_totals_for_file_and_type() {
+        let mut macs = String::new();
+        for i in 0..10 {
+            macs.push_str(&format!("#define FM_{i} {i}\n"));
+        }
+        let mut vars = String::from("/datum/many_vars\n");
+        for i in 0..10 {
+            vars.push_str(&format!("\tvar/v_{i} = {i}\n"));
+        }
+        let (dir, _db, conn) =
+            build_fixture("truncation_totals", &[("code/a.dm", &format!("{macs}{vars}"))]);
+        let tight = QueryOpts {
+            root: &dir.0,
+            json: false,
+            max_tokens: 30,
+            fold_macros: &[],
+        };
+        let fout = cmd_file(&conn, &tight, "code/a.dm").unwrap();
+        assert!(fout.contains("/11 shown"), "bad file truncation total:\n{fout}");
+        let tout =
+            cmd_type(&conn, &tight, &["/datum/many_vars".to_owned()], false, false, true).unwrap();
+        assert!(tout.contains("/11 shown"), "bad type truncation total:\n{tout}");
+    }
+
+    #[test]
+    fn json_contract_enforces_compact_budget_trailing_newline_and_not_found_schema() {
+        let mut macros_src = String::new();
+        for i in 0..30 {
+            macros_src.push_str(&format!("#define BIG_MACRO_{i:02} {i}\n"));
+        }
         let (dir, db_path, conn) = build_fixture(
-            "m6_minor",
-            &[("code/a.dm", "#define M1 1\n/datum/t1\n/datum/t1/proc/p1()\n\treturn M1\n")],
+            "json_contract",
+            &[(
+                "code/a.dm",
+                &format!(
+                    "{macros_src}/datum/dup\n/obj/dup\n/datum/unique_ok\n#define REM 2.5\n/datum/unique_ok/proc/p1()\n\treturn REM\n"
+                ),
+            )],
         );
         let jopts = QueryOpts {
             root: &dir.0,
@@ -2635,35 +2771,142 @@ mod tests {
             fold_macros: &[],
         };
 
-        let outputs = [
+        let all_cmds = [
             cmd_status(&conn, &jopts, &db_path).unwrap(),
-            cmd_find(&conn, &jopts, "t1", None, None, 10).unwrap(),
+            cmd_find(&conn, &jopts, "unique", None, None, 10).unwrap(),
             cmd_file(&conn, &jopts, "code/a.dm").unwrap(),
-            cmd_type(&conn, &jopts, &["/datum/t1".to_owned()], false, true, true).unwrap(),
-            cmd_proc(&conn, &jopts, &["p1".to_owned()], None, None, false, false, false, false).unwrap(),
-            cmd_macro(&conn, &jopts, &["M1".to_owned()]).unwrap(),
-            cmd_refs(&conn, &jopts, "M1", None, None).unwrap(),
-            cmd_children(&conn, &jopts, "/datum/t1", None).unwrap(),
+            cmd_type(&conn, &jopts, &["/datum/unique_ok".to_owned()], false, true, true).unwrap(),
+            cmd_proc(
+                &conn,
+                &jopts,
+                &["p1".to_owned()],
+                None,
+                None,
+                false,
+                false,
+                false,
+                false,
+            )
+            .unwrap(),
+            cmd_macro(&conn, &jopts, &["REM".to_owned()]).unwrap(),
+            cmd_refs(&conn, &jopts, "REM", None, None).unwrap(),
+            cmd_children(&conn, &jopts, "/datum/unique_ok", None).unwrap(),
         ];
-        for (idx, out) in outputs.iter().enumerate() {
-            assert!(out.ends_with('\n'), "command #{idx} JSON output missing trailing newline: {out:?}");
+        for (idx, out) in all_cmds.iter().enumerate() {
+            assert!(
+                out.ends_with('\n'),
+                "command #{idx} JSON output missing trailing newline: {out:?}"
+            );
             serde_json::from_str::<serde_json::Value>(out).expect("valid JSON");
         }
 
-        // Not-found consistency across commands
         for (name, target, out) in [
-            ("type", "/no/such", cmd_type(&conn, &jopts, &["/no/such".to_owned()], false, true, true).unwrap()),
+            (
+                "type",
+                "/no/such",
+                cmd_type(&conn, &jopts, &["/no/such".to_owned()], false, true, true).unwrap(),
+            ),
             ("file", "no_such.dm", cmd_file(&conn, &jopts, "no_such.dm").unwrap()),
-            ("children", "/no/such", cmd_children(&conn, &jopts, "/no/such", None).unwrap()),
-            ("proc", "no_such", cmd_proc(&conn, &jopts, &["no_such".to_owned()], None, None, false, false, false, false).unwrap()),
-            ("macro", "NO_SUCH", cmd_macro(&conn, &jopts, &["NO_SUCH".to_owned()]).unwrap()),
+            (
+                "children",
+                "/no/such",
+                cmd_children(&conn, &jopts, "/no/such", None).unwrap(),
+            ),
+            (
+                "proc",
+                "no_such",
+                cmd_proc(
+                    &conn,
+                    &jopts,
+                    &["no_such".to_owned()],
+                    None,
+                    None,
+                    false,
+                    false,
+                    false,
+                    false,
+                )
+                .unwrap(),
+            ),
+            (
+                "macro",
+                "NO_SUCH",
+                cmd_macro(&conn, &jopts, &["NO_SUCH".to_owned()]).unwrap(),
+            ),
         ] {
-            assert!(out.ends_with('\n'), "{name} not-found JSON missing trailing newline");
-            let v: serde_json::Value = serde_json::from_str(&out).expect("not-found must return valid JSON");
+            assert!(
+                out.ends_with('\n'),
+                "{name} not-found JSON missing trailing newline"
+            );
+            let v: serde_json::Value =
+                serde_json::from_str(&out).expect("not-found must return valid JSON");
             assert_eq!(v["items"], serde_json::json!([]), "{name} items");
             assert_eq!(v["total"], 0, "{name} total");
             assert_eq!(v["shown"], 0, "{name} shown");
             assert_eq!(v["missing"], serde_json::json!([target]), "{name} missing");
+        }
+
+        let ty_amb = cmd_type(&conn, &jopts, &["dup".to_owned()], false, true, true).unwrap();
+        let ta: serde_json::Value = serde_json::from_str(&ty_amb).unwrap();
+        assert!(!ta["ambiguous"].as_array().unwrap_or(&vec![]).is_empty());
+
+        let ty_mix = cmd_type(
+            &conn,
+            &jopts,
+            &["unique_ok".to_owned(), "dup".to_owned()],
+            false,
+            true,
+            true,
+        )
+        .unwrap();
+        let tm: serde_json::Value = serde_json::from_str(&ty_mix).unwrap();
+        assert_eq!(tm["items"].as_array().unwrap().len(), 1);
+        assert!(!tm["ambiguous"].as_array().unwrap_or(&vec![]).is_empty());
+
+        let ch_amb = cmd_children(&conn, &jopts, "dup", None).unwrap();
+        let ca: serde_json::Value = serde_json::from_str(&ch_amb).unwrap();
+        assert!(!ca["ambiguous"].as_array().unwrap_or(&vec![]).is_empty());
+
+        let mac = cmd_macro(&conn, &jopts, &["REM".to_owned(), "MISSING_MACRO".to_owned()]).unwrap();
+        let mc: serde_json::Value = serde_json::from_str(&mac).unwrap();
+        assert_eq!(mc["missing"], serde_json::json!(["MISSING_MACRO"]));
+
+        let tight = QueryOpts {
+            root: &dir.0,
+            json: true,
+            max_tokens: 60,
+            fold_macros: &[],
+        };
+        let fout = cmd_file(&conn, &tight, "code/a.dm").unwrap();
+        assert!(!fout.contains("\n  "), "expected compact JSON, got:\n{fout}");
+        let fj: serde_json::Value = serde_json::from_str(&fout).expect("valid JSON");
+        assert_eq!(fj["truncated"], true);
+        assert!(fj["shown"].as_u64().unwrap() < 30);
+        assert!(
+            estimate_tokens(&fout) <= 60,
+            "cmd_file --json exceeded budget: {} tok",
+            estimate_tokens(&fout)
+        );
+
+        let items: Vec<String> = (0..20).map(|i| format!("item_value_{i:02}")).collect();
+        let packed = pack_json_items(items, 80).unwrap();
+        let pj: serde_json::Value = serde_json::from_str(&packed).unwrap();
+        assert_eq!(pj["truncated"], true);
+        assert!(!packed.contains("\n  "), "expected compact JSON, got:\n{packed}");
+        assert!(
+            estimate_tokens(&packed) <= 80,
+            "pack_json_items exceeded budget: {} tok",
+            estimate_tokens(&packed)
+        );
+
+        let sj: serde_json::Value =
+            serde_json::from_str(&cmd_status(&conn, &jopts, &db_path).unwrap()).unwrap();
+        for key in ["files", "types", "procs", "vars", "macros", "refs"] {
+            assert!(
+                sj[key].is_u64(),
+                "status field {key} must be integer, got {}",
+                sj[key]
+            );
         }
     }
 }

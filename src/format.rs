@@ -77,3 +77,36 @@ impl TokenBudget {
         self.buf
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_budget_keeps_first_item_and_truncates_overflow() {
+        let mut budget = TokenBudget::new(10);
+        let first = "first_entry_longer_than_budget\n";
+        let second = "second_entry\n";
+        assert!(budget.try_push_item(first), "first item must always fit");
+        assert!(!budget.try_push_item(second), "overflow item must truncate");
+        assert!(budget.truncated);
+        budget.set_total(5);
+        let out = budget.finish("pass --max-tokens 0");
+        assert!(out.contains(first));
+        assert!(!out.contains(second));
+        assert!(out.contains("[truncated: 1/5 shown"));
+        assert!(out.contains("pass --max-tokens 0"));
+    }
+
+    #[test]
+    fn token_budget_zero_means_unlimited() {
+        let mut budget = TokenBudget::new(0);
+        for i in 0..50 {
+            assert!(budget.try_push_item(&format!("item_{i:02}_payload\n")));
+        }
+        assert!(!budget.truncated);
+        assert_eq!(budget.shown, 50);
+        let out = budget.finish("unused");
+        assert!(!out.contains("[truncated:"));
+    }
+}

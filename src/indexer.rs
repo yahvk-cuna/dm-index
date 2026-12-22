@@ -261,6 +261,19 @@ pub fn build_index_with_context(
     };
     let define_history = pp.finalize();
 
+    #[cfg(test)]
+    {
+        let errors: Vec<String> = context
+            .errors()
+            .iter()
+            .filter(|e| e.severity() == dm::Severity::Error)
+            .map(|e| e.to_string())
+            .collect();
+        if !errors.is_empty() {
+            return Err(anyhow!("DM fixture has parse errors:\n{}", errors.join("\n")));
+        }
+    }
+
     // Prepare atomic temp database.
     if let Some(parent) = db_path.parent()
         && !parent.as_os_str().is_empty()
@@ -689,7 +702,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bug_m4_extract_var_raw_expr_multiline() {
+    fn extracts_multiline_list_var_initializer() {
         let lines = vec![
             "\tvar/list/items = list(".to_owned(),
             "\t\t\"a\",".to_owned(),
@@ -699,5 +712,16 @@ mod tests {
         ];
         let expr = extract_var_raw_expr(&lines, 1).expect("expected raw expr");
         assert_eq!(expr, "list(\"a\", \"b\",)");
+    }
+
+    #[test]
+    fn extracts_backslash_continued_var_initializer_without_comments() {
+        let lines = vec![
+            "\tvar/rate = 0.5 * \\ // half rate".to_owned(),
+            "\t\tREM // base multiplier".to_owned(),
+            "\tvar/next = 1".to_owned(),
+        ];
+        let expr = extract_var_raw_expr(&lines, 1).expect("expected raw expr");
+        assert_eq!(expr, "0.5 * REM");
     }
 }

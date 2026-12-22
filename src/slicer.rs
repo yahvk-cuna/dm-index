@@ -1115,9 +1115,10 @@ pub fn extract_candidate_macro_idents(code: &str) -> Vec<(String, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use indoc::indoc;
 
     #[test]
-    fn finds_proc_end_with_nested_blocks_and_trailing_comments() {
+    fn find_proc_end_handles_nested_blocks_and_trailing_comments() {
         let src = [
             "/datum/reagent/proc/on_mob_life(mob/living/carbon/M)",
             "\tif(M.stat == DEAD)",
@@ -1132,7 +1133,7 @@ mod tests {
     }
 
     #[test]
-    fn finds_proc_end_with_multiline_string_and_ifdef() {
+    fn find_proc_end_handles_multiline_params_strings_and_ifdef() {
         let src = [
             "/mob/proc/foo(",
             "\t\ta,",
@@ -1150,49 +1151,94 @@ mod tests {
     }
 
     #[test]
-    fn strips_comments_preserving_strings() {
-        let code = concat!(
-            "\tvar/x = \"// not a comment\" // trailing\n",
-            "\t/* block\n",
-            "\tcomment */\n",
-            "\treturn x\n"
-        );
+    fn strip_comments_preserves_strings_and_interpolations() {
+        let code = indoc! {r#"
+            /datum/demo/proc/test()
+                var/x = "// not a comment" // trailing
+                var/s = "[a ? "http://x" : "y"]" // trailing
+                /* block
+                comment */
+                return x
+        "#};
         let stripped = strip_comments(code);
-        assert_eq!(stripped, "\tvar/x = \"// not a comment\"\n\treturn x");
-    }
-
-    #[test]
-    fn folds_lang_macro_calls() {
-        let code = concat!(
-            "to_chat(M, span_warning(LANG(\"datum.cc1b57a1bfbd09a9\", null)))\n",
-            "visible_message(LANG(\"datum.925ff6818287dad6\", list(patient)))\n",
-            "say(LANG(\"datum.abc\", \"Hello\"))\n",
-        );
-        let folded = fold_macro_calls(code, &["LANG".to_owned()]);
         assert_eq!(
-            folded,
-            concat!(
-                "to_chat(M, span_warning(LANG(...)))\n",
-                "visible_message(LANG(list(patient)))\n",
-                "say(LANG(\"Hello\"))",
-                "\n",
-            )
+            stripped,
+            indoc! {r#"
+                /datum/demo/proc/test()
+                    var/x = "// not a comment"
+                    var/s = "[a ? "http://x" : "y"]"
+                    return x"#}
         );
     }
 
     #[test]
-    fn detects_parent_call_outside_comments_and_strings() {
+    fn fold_macro_calls_folds_lang_variants_and_generic_macros() {
+        let fold = vec!["LANG".to_owned(), "ASSERT".to_owned()];
+
+        let variants = indoc! {r#"
+            to_chat(M, span_warning(LANG("datum.cc1b57a1bfbd09a9", null)))
+            visible_message(LANG("datum.925ff6818287dad6", list(patient)))
+            say(LANG("datum.abc", "Hello"))
+        "#};
+        assert_eq!(
+            fold_macro_calls(variants, &fold),
+            indoc! {r#"
+                to_chat(M, span_warning(LANG(...)))
+                visible_message(LANG(list(patient)))
+                say(LANG("Hello"))
+            "#}
+        );
+
+        let multiline = "var/h = {\"<a title=\"x>\nLANG(\"k0\", null)\n\"}\nsay(LANG(\"k1\", null))\n";
+        assert_eq!(
+            fold_macro_calls(multiline, &fold),
+            "var/h = {\"<a title=\"x>\nLANG(\"k0\", null)\n\"}\nsay(LANG(...))\n"
+        );
+
+        let interp = "var/msg = \"[LANG(\"k2\", null)]<br>\"\n";
+        assert_eq!(
+            fold_macro_calls(interp, &fold),
+            "var/msg = \"[LANG(...)]<br>\"\n"
+        );
+
+        let nested = "say(LANG(\"outer\", list(x ? y : LANG(\"inner\", null))))\n";
+        assert_eq!(
+            fold_macro_calls(nested, &fold),
+            "say(LANG(list(x ? y : LANG(...))))\n"
+        );
+
+        let generic = "ASSERT(a == b, \"bad\")\n";
+        assert_eq!(fold_macro_calls(generic, &fold), "ASSERT(...)\n");
+    }
+
+    #[test]
+    fn split_top_level_args_ignores_commas_in_multiline_strings() {
+        let args = split_top_level_args("\"k\", {\"a \" b } , c\"}");
+        assert_eq!(args, vec!["\"k\"", "{\"a \" b } , c\"}"]);
+    }
+
+    #[test]
+    fn analyze_proc_slice_detects_parent_calls_only_in_code() {
         let empty_macros = HashMap::new();
         let empty_procs = HashSet::new();
-        let lines1 = ["/mob/foo()", "\t. = ..()", "\treturn"];
-        assert!(analyze_proc_slice(&lines1, 1, 3, &empty_macros, &empty_procs).0);
+        let with_parent = ["/mob/Login()", "\t. = ..()", "\treturn"];
+        assert!(analyze_proc_slice(&with_parent, 1, 3, &empty_macros, &empty_procs).0);
 
-        let lines2 = ["/mob/foo()", "\t// ..()", "\tvar/s = \"..()\""];
-        assert!(!analyze_proc_slice(&lines2, 1, 3, &empty_macros, &empty_procs).0);
+        let only_comments_and_strings = ["/mob/Login()", "\t// ..()", "\tvar/s = \"..()\""];
+        assert!(
+            !analyze_proc_slice(
+                &only_comments_and_strings,
+                1,
+                3,
+                &empty_macros,
+                &empty_procs
+            )
+            .0
+        );
     }
 
     #[test]
-    fn extracts_code_refs_and_macros() {
+    fn analyze_proc_slice_extracts_macro_proc_and_type_refs() {
         let lines = [
             "/mob/living/carbon/human/proc/acid_act(acidpwr, acid_volume)",
             "\tvar/acidity = acidpwr * min(acid_volume * ACID_SCALE, 0.1)",
@@ -1223,65 +1269,10 @@ mod tests {
     }
 
     #[test]
-    fn bug_m4_strip_comments_string_interpolation() {
-        let code = "\tvar/s = \"[a ? \"http://x\" : \"y\"]\" // trailing\n";
-        assert_eq!(strip_comments(code), "\tvar/s = \"[a ? \"http://x\" : \"y\"]\"");
-    }
-
-    #[test]
-    fn bug_m4_m3_fold_macros_multiline_interp_nested_and_generic() {
-        let fold = vec!["LANG".to_owned(), "ASSERT".to_owned()];
-
-        let s1 = "var/h = {\"<a title=\"x>\nLANG(\"k0\", null)\n\"}\nsay(LANG(\"k1\", null))\n";
-        assert_eq!(
-            fold_macro_calls(s1, &fold),
-            "var/h = {\"<a title=\"x>\nLANG(\"k0\", null)\n\"}\nsay(LANG(...))\n"
-        );
-
-        let s2 = "var/msg = \"[LANG(\"k2\", null)]<br>\"\n";
-        assert_eq!(fold_macro_calls(s2, &fold), "var/msg = \"[LANG(...)]<br>\"\n");
-
-        let s3 = "say(LANG(\"outer\", list(x ? y : LANG(\"inner\", null))))\n";
-        assert_eq!(
-            fold_macro_calls(s3, &fold),
-            "say(LANG(list(x ? y : LANG(...))))\n"
-        );
-
-        let s4 = "ASSERT(a == b, \"bad\")\n";
-        assert_eq!(fold_macro_calls(s4, &fold), "ASSERT(...)\n");
-    }
-
-    #[test]
-    fn bug_m4_split_top_level_args_multiline_string() {
-        let args = split_top_level_args("\"k\", {\"a \" b } , c\"}");
-        assert_eq!(args, vec!["\"k\"", "{\"a \" b } , c\"}"]);
-    }
-
-    #[test]
-    fn bug_m4_extract_referenced_macros_skips_comments_and_multiline_strings() {
-        let code = concat!(
-            "// FAKE1\n",
-            "/* FAKE2 */\n",
-            "var/h = {\"<div class=\"FAKE3\">\n",
-            "FAKE4\n",
-            "\"}\n",
-            "var/s = \"[REAL_IN_INTERP]\"\n",
-            "return REAL_MACRO\n",
-        );
-        assert_eq!(
-            extract_candidate_macro_idents(code),
-            vec![
-                ("REAL_IN_INTERP".to_owned(), false),
-                ("REAL_MACRO".to_owned(), false),
-            ]
-        );
-    }
-
-    #[test]
-    fn bug_m7_root_types_and_header_default_arg_calls() {
+    fn analyze_proc_slice_extracts_root_types_and_header_default_arg_calls() {
         let lines = [
-            "/obj/item/proc/dump(atom/t = drop_location())",
-            "\tif(istype(t, /turf))",
+            "/obj/item/proc/dump(atom/target = drop_location())",
+            "\tif(istype(target, /turf))",
             "\t\treturn 1",
         ];
         let macros = HashMap::new();
@@ -1307,5 +1298,25 @@ mod tests {
             "expected root type /turf, got: {refs:?}"
         );
         assert!(!refs.iter().any(|r| r.symbol == "dump"));
+    }
+
+    #[test]
+    fn extract_candidate_macros_skips_comments_and_multiline_strings() {
+        let code = indoc! {r#"
+            // FAKE1
+            /* FAKE2 */
+            var/h = {"<div class="FAKE3">
+            FAKE4
+            "}
+            var/s = "[REAL_IN_INTERP]"
+            return REAL_MACRO
+        "#};
+        assert_eq!(
+            extract_candidate_macro_idents(code),
+            vec![
+                ("REAL_IN_INTERP".to_owned(), false),
+                ("REAL_MACRO".to_owned(), false),
+            ]
+        );
     }
 }
