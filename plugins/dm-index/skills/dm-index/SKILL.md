@@ -55,10 +55,10 @@ Accepts bare proc names (`on_mob_life`) or qualified paths (`/datum/reagent/proc
   - Leading `/` + trailing `/*` (subtree): `--owner /datum/reagent/*` matches the type and all descendants.
   - Otherwise (substring): `--owner lidocaine` matches case-insensitively.
 - `--file <SUBSTR>`: Filter by relative file path substring (e.g. `--file modular_`).
-- `--code`: Slice the proc body (strips comments by default, applies `--fold-macro`, expands multi-line macro calls to their closing `)`, and appends a `[macros]` table of referenced macros).
+- `--code`: Slice the proc body (strips comments by default, applies `--fold-macro`, expands multi-line macro calls to their closing `)`, and appends a deduplicated `[macros]` section at the end).
 - `--hash`: Compute a normalized XXH3-64 fingerprint (`xxh3:<16-hex-chars>`) for each matched proc body (ignores comments, whitespace, and folded `--fold-macro` arguments; works with or without `--code`).
 - `--with-parents`: Implies `--code` and recursively expands `..()` parent/prior-override implementations.
-- `--no-macros`: Omit the `[macros]` footer in `--code` output.
+- `--macros <smart|all|none>`: Control the `[macros]` section in `--code` output (default `smart`: omits pure string tags and bitmasks, keeps signatures only for long functional macros, exempts same-file local macros, and expands nested macros; `all` includes full bodies; `none` omits `[macros]`).
 - `--keep-comments`: Keep source comments while still applying `--fold-macro`.
 - `--no-fold` / `--raw`: Disable `--fold-macro` folding (`--raw` = `--keep-comments --no-fold`).
 

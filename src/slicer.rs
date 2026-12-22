@@ -580,6 +580,90 @@ pub fn extract_candidate_macro_idents(code: &str) -> Vec<(String, bool)> {
     found
 }
 
+fn strip_balanced_outer_parens<'a>(mut toks: &'a [&'a SpanToken]) -> &'a [&'a SpanToken] {
+    while toks.len() >= 2
+        && matches!(toks[0].token, Token!['('])
+        && matches!(toks[toks.len() - 1].token, Token![')'])
+    {
+        let mut depth = 0usize;
+        let mut wraps_all = true;
+        for (i, st) in toks.iter().enumerate() {
+            match st.token {
+                Token!['('] => depth += 1,
+                Token![')'] => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 && i + 1 < toks.len() {
+                        wraps_all = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if wraps_all && depth == 0 {
+            toks = &toks[1..toks.len() - 1];
+        } else {
+            break;
+        }
+    }
+    toks
+}
+
+/// Returns `true` if `body` is a pure string literal (optionally wrapped in balanced parentheses)
+/// with no interpolation or other tokens (e.g. `"toxin"`, `("co2")`).
+pub fn is_pure_string_macro_body(body: &str) -> bool {
+    let tokens = lex_tokens(body);
+    let non_ws: Vec<&SpanToken> = tokens.iter().filter(|st| !is_ws_token(&st.token)).collect();
+    let inner = strip_balanced_outer_parens(&non_ws);
+    matches!(inner, [st] if matches!(st.token, Token::String(_, _)))
+}
+
+/// Returns `true` if `body` is a pure bit-shift or bitmask expression:
+/// - a hex integer literal (optionally parenthesized or bitwise-negated, e.g. `0xFFFF`, `~0x0F`), or
+/// - an expression containing at least one bitwise operator (`<<`, `>>`, `|`, `&`, `^`, `~`)
+///   composed solely of ints, idents, parens, and bitwise operators (plus `-` when a shift is present,
+///   e.g. `(1<<24)-1`).
+///
+/// Plain decimal integers (`0`, `3`, `-1`), floats, and arithmetic expressions return `false`.
+pub fn is_bitmask_macro_body(body: &str) -> bool {
+    let tokens = lex_tokens(body);
+    let non_ws: Vec<&SpanToken> = tokens.iter().filter(|st| !is_ws_token(&st.token)).collect();
+    if non_ws.is_empty() {
+        return false;
+    }
+
+    let inner = strip_balanced_outer_parens(&non_ws);
+    if let [st] = inner
+        && matches!(st.token, Token::Int(_))
+    {
+        let raw = body.get(st.start_byte..st.end_byte).unwrap_or("");
+        return raw.starts_with("0x") || raw.starts_with("0X");
+    }
+
+    let mut has_bitwise_op = false;
+    let mut has_shift = false;
+    let mut has_minus = false;
+
+    for st in &non_ws {
+        match st.token {
+            Token::Int(_) | Token::Ident(_, _) | Token!['('] | Token![')'] => {}
+            Token![<<] | Token![>>] => {
+                has_bitwise_op = true;
+                has_shift = true;
+            }
+            Token![|] | Token![&] | Token![^] | Token![~] => {
+                has_bitwise_op = true;
+            }
+            Token![-] => {
+                has_minus = true;
+            }
+            _ => return false,
+        }
+    }
+
+    has_bitwise_op && (!has_minus || has_shift)
+}
+
 fn truncate_utf8(s: &str, max_bytes: usize) -> String {
     s[..s.floor_char_boundary(max_bytes)].to_owned()
 }
@@ -885,5 +969,33 @@ mod tests {
         );
         assert_eq!(h1, h2);
         assert_ne!(h1, h3);
+    }
+
+    #[test]
+    fn classifies_pure_string_and_bitmask_macro_bodies() {
+        assert!(is_pure_string_macro_body("\"toxin\""));
+        assert!(is_pure_string_macro_body("(\"co2\")"));
+        assert!(!is_pure_string_macro_body("\"[t]\""));
+        assert!(!is_pure_string_macro_body("\"a\" + \"b\""));
+        assert!(!is_pure_string_macro_body(""));
+        assert!(!is_pure_string_macro_body("'icon.dmi'"));
+
+        assert!(is_bitmask_macro_body("1<<0"));
+        assert!(is_bitmask_macro_body("(1<<4)"));
+        assert!(is_bitmask_macro_body("(1<<0) | (1<<2)"));
+        assert!(is_bitmask_macro_body("(1<<24)-1"));
+        assert!(is_bitmask_macro_body("~0"));
+        assert!(is_bitmask_macro_body("~(1<<3)"));
+        assert!(is_bitmask_macro_body("FLAG_A | FLAG_B"));
+        assert!(is_bitmask_macro_body("0xFFFF"));
+        assert!(is_bitmask_macro_body("(0x00FF)"));
+
+        assert!(!is_bitmask_macro_body("0"));
+        assert!(!is_bitmask_macro_body("3"));
+        assert!(!is_bitmask_macro_body("-1"));
+        assert!(!is_bitmask_macro_body("0.4"));
+        assert!(!is_bitmask_macro_body("0.5 * REAGENTS_METABOLISM"));
+        assert!(!is_bitmask_macro_body("BASE - 1"));
+        assert!(!is_bitmask_macro_body("REAGENTS_EFFECT_MULTIPLIER"));
     }
 }

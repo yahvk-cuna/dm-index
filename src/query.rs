@@ -9,11 +9,12 @@ use rusqlite::{
 };
 use serde::Serialize;
 
-use crate::cli::{RefKind, SymbolKind};
+use crate::cli::{MacroMode, RefKind, SymbolKind};
 use crate::db::{get_meta, git_head_commit, git_is_dirty, is_index_stale, normalize_rel_path};
 use crate::format::{TokenBudget, estimate_tokens};
 use crate::slicer::{
-    expand_unclosed_call_end_line, extract_candidate_macro_idents, hash_proc_code, slice_proc_code,
+    expand_unclosed_call_end_line, extract_candidate_macro_idents, hash_proc_code,
+    is_bitmask_macro_body, is_pure_string_macro_body, slice_proc_code,
 };
 
 pub struct QueryOpts<'a> {
@@ -1163,6 +1164,10 @@ pub fn cmd_type(
     Ok(budget.finish("use --no-vars / --no-procs or increase --max-tokens"))
 }
 
+fn is_zero(v: &usize) -> bool {
+    *v == 0
+}
+
 #[derive(Serialize)]
 struct ProcOutputItem {
     owner: String,
@@ -1179,10 +1184,24 @@ struct ProcOutputItem {
     hash: Option<String>,
     code: Option<String>,
     macros: Vec<MacroSummary>,
+    #[serde(skip_serializing_if = "is_zero")]
+    omitted_macros: usize,
+    #[serde(skip)]
+    omitted_macro_names: Vec<String>,
 }
 
 #[derive(Serialize, Clone)]
 struct MacroSummary {
+    name: String,
+    params: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    body: Option<String>,
+    file: Option<String>,
+    line: Option<i64>,
+}
+
+#[derive(Clone)]
+struct CachedMacro {
     name: String,
     params: Option<String>,
     body: String,
@@ -1286,11 +1305,54 @@ fn find_immediate_parent_proc(conn: &Connection, pr: &ProcRow) -> Result<Option<
     find_ancestor_proc(conn, &pr.owner, &pr.name)
 }
 
-fn fetch_macros_on_demand(
+const SMART_FN_MACRO_MAX_CHARS: usize = 40;
+const MAX_NESTED_MACRO_DEPTH: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MacroDisposition {
+    Full,
+    SignatureOnly,
+    Omit,
+}
+
+fn classify_macro(m: &CachedMacro, mode: MacroMode, proc_file: &str) -> MacroDisposition {
+    match mode {
+        MacroMode::None => MacroDisposition::Omit,
+        MacroMode::All => MacroDisposition::Full,
+        MacroMode::Smart => {
+            if m.file.as_deref() == Some(proc_file) {
+                return MacroDisposition::Full;
+            }
+            if m.params.is_some() {
+                if m.body.chars().count() < SMART_FN_MACRO_MAX_CHARS {
+                    return MacroDisposition::Full;
+                } else {
+                    return MacroDisposition::SignatureOnly;
+                }
+            }
+            if is_pure_string_macro_body(&m.body) || is_bitmask_macro_body(&m.body) {
+                return MacroDisposition::Omit;
+            }
+            MacroDisposition::Full
+        }
+    }
+}
+
+fn macro_param_names(params: Option<&str>) -> HashSet<&str> {
+    let Some(raw) = params else {
+        return HashSet::new();
+    };
+    raw.split(',')
+        .map(|p| p.trim().trim_end_matches("...").trim())
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+fn load_macros_into_cache(
     conn: &Connection,
     candidates: &[(String, bool)],
-    cache: &mut HashMap<String, Option<MacroSummary>>,
-) -> Result<(Vec<MacroSummary>, usize)> {
+    cache: &mut HashMap<String, Option<CachedMacro>>,
+) -> Result<usize> {
     let mut missing: Vec<String> = Vec::new();
     let mut seen_missing: HashSet<String> = HashSet::new();
     for (name, _) in candidates {
@@ -1314,7 +1376,7 @@ fn fetch_macros_on_demand(
             let mut stmt = conn.prepare(&sql)?;
             let bind_vals: Vec<Value> = chunk.iter().cloned().map(Value::from).collect();
             let iter = stmt.query_map(rusqlite::params_from_iter(bind_vals), |r| {
-                Ok(MacroSummary {
+                Ok(CachedMacro {
                     name: r.get(0)?,
                     params: r.get(1)?,
                     body: r.get(2)?,
@@ -1332,18 +1394,139 @@ fn fetch_macros_on_demand(
             }
         }
     }
+    Ok(loaded)
+}
 
-    let mut used = Vec::new();
-    let mut seen_used = HashSet::new();
+#[allow(clippy::too_many_arguments)]
+fn resolve_macros_recursive(
+    conn: &Connection,
+    candidates: &[(String, bool)],
+    macro_mode: MacroMode,
+    proc_file: &str,
+    depth: usize,
+    cache: &mut HashMap<String, Option<CachedMacro>>,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<MacroSummary>,
+    omitted: &mut Vec<String>,
+) -> Result<usize> {
+    if candidates.is_empty() {
+        return Ok(0);
+    }
+    let mut loaded = load_macros_into_cache(conn, candidates, cache)?;
+
     for (name, followed_by_paren) in candidates {
-        if let Some(Some(ms)) = cache.get(name) {
-            let is_fn = ms.params.is_some();
-            if is_fn == *followed_by_paren && seen_used.insert(name.clone()) {
-                used.push(ms.clone());
+        let Some(cached) = cache.get(name).and_then(|opt| opt.as_ref()).cloned() else {
+            continue;
+        };
+        let is_fn = cached.params.is_some();
+        if is_fn != *followed_by_paren || !seen.insert(cached.name.clone()) {
+            continue;
+        }
+        match classify_macro(&cached, macro_mode, proc_file) {
+            MacroDisposition::Omit => {
+                omitted.push(cached.name);
+            }
+            MacroDisposition::SignatureOnly => {
+                out.push(MacroSummary {
+                    name: cached.name,
+                    params: cached.params,
+                    body: None,
+                    file: cached.file,
+                    line: cached.line,
+                });
+            }
+            MacroDisposition::Full => {
+                let body_for_nested = cached.body.clone();
+                let params_for_nested = cached.params.clone();
+                out.push(MacroSummary {
+                    name: cached.name,
+                    params: cached.params,
+                    body: Some(cached.body),
+                    file: cached.file,
+                    line: cached.line,
+                });
+                if depth < MAX_NESTED_MACRO_DEPTH {
+                    let param_names = macro_param_names(params_for_nested.as_deref());
+                    let nested: Vec<(String, bool)> =
+                        extract_candidate_macro_idents(&body_for_nested)
+                            .into_iter()
+                            .filter(|(ident, _)| {
+                                !param_names.contains(ident.as_str())
+                                    && !seen.contains(ident.as_str())
+                            })
+                            .collect();
+                    loaded += resolve_macros_recursive(
+                        conn,
+                        &nested,
+                        macro_mode,
+                        proc_file,
+                        depth + 1,
+                        cache,
+                        seen,
+                        out,
+                        omitted,
+                    )?;
+                }
             }
         }
     }
-    Ok((used, loaded))
+    Ok(loaded)
+}
+
+fn fetch_macros_on_demand(
+    conn: &Connection,
+    candidates: &[(String, bool)],
+    macro_mode: MacroMode,
+    proc_file: &str,
+    cache: &mut HashMap<String, Option<CachedMacro>>,
+) -> Result<(Vec<MacroSummary>, Vec<String>, usize)> {
+    if macro_mode == MacroMode::None {
+        return Ok((Vec::new(), Vec::new(), 0));
+    }
+    let mut used = Vec::new();
+    let mut omitted = Vec::new();
+    let mut seen = HashSet::new();
+    let loaded = resolve_macros_recursive(
+        conn,
+        candidates,
+        macro_mode,
+        proc_file,
+        0,
+        cache,
+        &mut seen,
+        &mut used,
+        &mut omitted,
+    )?;
+    Ok((used, omitted, loaded))
+}
+
+fn format_omitted_macros_hint(omitted_count: usize, has_sig_only: bool) -> Option<String> {
+    if omitted_count > 0 {
+        let noun = if omitted_count == 1 {
+            "macro"
+        } else {
+            "macros"
+        };
+        Some(format!(
+            "  [{omitted_count} {noun} omitted (strings/bitmasks); use `dm-index macro <NAME>`]\n"
+        ))
+    } else if has_sig_only {
+        Some("  [... omitted; use `dm-index macro <NAME>`]\n".to_owned())
+    } else {
+        None
+    }
+}
+
+fn format_macro_line(m: &MacroSummary) -> String {
+    let p = m
+        .params
+        .as_deref()
+        .map(|s| format!("({s})"))
+        .unwrap_or_default();
+    match &m.body {
+        Some(body) => format!("  {}{p} = {body}\n", m.name),
+        None => format!("  {}{p} = ...\n", m.name),
+    }
 }
 
 #[derive(Debug, Default)]
@@ -1363,7 +1546,7 @@ pub fn cmd_proc(
     code: bool,
     include_hash: bool,
     with_parents: bool,
-    no_macros: bool,
+    macro_mode: MacroMode,
     keep_comments: bool,
     no_fold: bool,
 ) -> Result<String> {
@@ -1376,7 +1559,7 @@ pub fn cmd_proc(
         code,
         include_hash,
         with_parents,
-        no_macros,
+        macro_mode,
         keep_comments,
         no_fold,
     )?;
@@ -1438,7 +1621,7 @@ fn cmd_proc_inner(
     code: bool,
     include_hash: bool,
     with_parents: bool,
-    no_macros: bool,
+    macro_mode: MacroMode,
     keep_comments: bool,
     no_fold: bool,
 ) -> Result<(String, ProcExecStats)> {
@@ -1599,7 +1782,7 @@ fn cmd_proc_inner(
 
     let want_code = code || with_parents;
     let total_rows = rows.len();
-    let mut macro_cache: HashMap<String, Option<MacroSummary>> = HashMap::new();
+    let mut macro_cache: HashMap<String, Option<CachedMacro>> = HashMap::new();
     let mut file_cache: HashMap<String, Vec<String>> = HashMap::new();
 
     if opts.json {
@@ -1613,7 +1796,7 @@ fn cmd_proc_inner(
                 pr,
                 want_code,
                 include_hash,
-                no_macros,
+                macro_mode,
                 keep_comments,
                 no_fold,
                 &mut macro_cache,
@@ -1658,6 +1841,11 @@ fn cmd_proc_inner(
             h.resolved.line_end
         ));
     }
+    let mut merged_macros: Vec<MacroSummary> = Vec::new();
+    let mut merged_macro_idx: HashMap<String, usize> = HashMap::new();
+    let mut merged_omitted: HashSet<String> = HashSet::new();
+    let mut reserved_macro_tokens = 0usize;
+
     for pr in rows {
         let item = build_proc_output_item(
             conn,
@@ -1665,7 +1853,7 @@ fn cmd_proc_inner(
             pr,
             want_code,
             include_hash,
-            no_macros,
+            macro_mode,
             keep_comments,
             no_fold,
             &mut macro_cache,
@@ -1702,25 +1890,100 @@ fn cmd_proc_inner(
             if !code_str.ends_with('\n') {
                 block.push('\n');
             }
-            if !item.macros.is_empty() {
-                block.push_str("  [macros]\n");
-                for m in &item.macros {
-                    let p = m
-                        .params
-                        .as_deref()
-                        .map(|s| format!("({s})"))
-                        .unwrap_or_default();
-                    let loc = match (&m.file, m.line) {
-                        (Some(f), Some(l)) => format!("  [{f}:{l}]"),
-                        _ => String::new(),
-                    };
-                    block.push_str(&format!("    {}{p} = {}{loc}\n", m.name, m.body));
+            block.push('\n');
+        }
+
+        let had_section = !merged_macros.is_empty() || !merged_omitted.is_empty();
+        let old_hint_cost = format_omitted_macros_hint(
+            merged_omitted.len(),
+            merged_macros.iter().any(|m| m.body.is_none()),
+        )
+        .map(|s| estimate_tokens(&s))
+        .unwrap_or(0);
+
+        let mut extra_macro_tokens = 0usize;
+        let mut adds_sig_only = false;
+        let mut new_omitted_count = 0usize;
+        if !item.macros.is_empty() || !item.omitted_macro_names.is_empty() {
+            if !had_section {
+                extra_macro_tokens += estimate_tokens("[macros]\n");
+            }
+            for m in &item.macros {
+                match merged_macro_idx.get(&m.name) {
+                    None => {
+                        extra_macro_tokens += estimate_tokens(&format_macro_line(m));
+                        if m.body.is_none() {
+                            adds_sig_only = true;
+                        }
+                    }
+                    Some(&idx) if merged_macros[idx].body.is_none() && m.body.is_some() => {
+                        let old_cost = estimate_tokens(&format_macro_line(&merged_macros[idx]));
+                        let new_cost = estimate_tokens(&format_macro_line(m));
+                        extra_macro_tokens += new_cost.saturating_sub(old_cost);
+                    }
+                    Some(_) => {}
                 }
             }
-            block.push('\n');
+            for name in &item.omitted_macro_names {
+                if !merged_macro_idx.contains_key(name) && !merged_omitted.contains(name) {
+                    new_omitted_count += 1;
+                }
+            }
+            let new_hint_cost = format_omitted_macros_hint(
+                merged_omitted.len() + new_omitted_count,
+                merged_macros.iter().any(|m| m.body.is_none()) || adds_sig_only,
+            )
+            .map(|s| estimate_tokens(&s))
+            .unwrap_or(0);
+            extra_macro_tokens += new_hint_cost.saturating_sub(old_hint_cost);
+        }
+
+        if opts.max_tokens > 0
+            && budget.shown > 0
+            && budget.used_tokens
+                + reserved_macro_tokens
+                + estimate_tokens(&block)
+                + extra_macro_tokens
+                > opts.max_tokens
+        {
+            budget.truncated = true;
+            break;
         }
         if !budget.try_push_item(&block) {
             break;
+        }
+        for m in item.macros {
+            merged_omitted.remove(&m.name);
+            match merged_macro_idx.get(&m.name).copied() {
+                None => {
+                    let idx = merged_macros.len();
+                    merged_macro_idx.insert(m.name.clone(), idx);
+                    merged_macros.push(m);
+                }
+                Some(idx) if merged_macros[idx].body.is_none() && m.body.is_some() => {
+                    merged_macros[idx] = m;
+                }
+                Some(_) => {}
+            }
+        }
+        for name in item.omitted_macro_names {
+            if !merged_macro_idx.contains_key(&name) {
+                merged_omitted.insert(name);
+            }
+        }
+        reserved_macro_tokens += extra_macro_tokens;
+    }
+
+    if !merged_macros.is_empty() || !merged_omitted.is_empty() {
+        budget.push_raw("[macros]\n");
+        for m in &merged_macros {
+            budget.push_raw(&format_macro_line(m));
+        }
+        if let Some(hint) = format_omitted_macros_hint(
+            merged_omitted.len(),
+            merged_macros.iter().any(|m| m.body.is_none()),
+        ) {
+            budget.push_raw(&hint);
         }
     }
 
@@ -1737,10 +2000,10 @@ fn build_proc_output_item(
     pr: ProcRow,
     want_code: bool,
     include_hash: bool,
-    no_macros: bool,
+    macro_mode: MacroMode,
     keep_comments: bool,
     no_fold: bool,
-    macro_cache: &mut HashMap<String, Option<MacroSummary>>,
+    macro_cache: &mut HashMap<String, Option<CachedMacro>>,
     file_cache: &mut HashMap<String, Vec<String>>,
     stats: &mut ProcExecStats,
 ) -> Result<ProcOutputItem> {
@@ -1761,7 +2024,7 @@ fn build_proc_output_item(
     };
 
     let mut effective_line_end = pr.line_end;
-    let (hash, sliced, macros_used) = if want_code || include_hash {
+    let (hash, sliced, macros_used, omitted_names) = if want_code || include_hash {
         if !file_cache.contains_key(&pr.file)
             && let Ok(lines) = read_source_lines(opts.root, &pr.file)
         {
@@ -1782,25 +2045,32 @@ fn build_proc_output_item(
             );
             let proc_hash = include_hash.then(|| hash_proc_code(&code_str));
             if want_code {
-                let used = if !no_macros {
+                let (used, omitted) = if macro_mode != MacroMode::None {
                     let candidates = extract_candidate_macro_idents(&code_str);
-                    let (u, loaded) = fetch_macros_on_demand(conn, &candidates, macro_cache)?;
+                    let (u, o, loaded) = fetch_macros_on_demand(
+                        conn,
+                        &candidates,
+                        macro_mode,
+                        &pr.file,
+                        macro_cache,
+                    )?;
                     stats.macros_loaded += loaded;
-                    u
+                    (u, o)
                 } else {
-                    Vec::new()
+                    (Vec::new(), Vec::new())
                 };
-                (proc_hash, Some(code_str), used)
+                (proc_hash, Some(code_str), used, omitted)
             } else {
-                (proc_hash, None, Vec::new())
+                (proc_hash, None, Vec::new(), Vec::new())
             }
         } else {
-            (None, None, Vec::new())
+            (None, None, Vec::new(), Vec::new())
         }
     } else {
-        (None, None, Vec::new())
+        (None, None, Vec::new(), Vec::new())
     };
 
+    let omitted_macros = omitted_names.len();
     Ok(ProcOutputItem {
         owner: pr.owner,
         name: pr.name,
@@ -1815,6 +2085,8 @@ fn build_proc_output_item(
         hash,
         code: sliced,
         macros: macros_used,
+        omitted_macros,
+        omitted_macro_names: omitted_names,
     })
 }
 
@@ -2336,7 +2608,7 @@ mod tests {
             true,
             false,
             true,
-            false,
+            MacroMode::Smart,
             false,
             false,
         )
@@ -2578,7 +2850,7 @@ mod tests {
             true,
             false,
             true,
-            false,
+            MacroMode::Smart,
             false,
             false,
         )
@@ -2606,7 +2878,7 @@ mod tests {
             true,
             false,
             true,
-            false,
+            MacroMode::Smart,
             false,
             false,
         )
@@ -2654,7 +2926,7 @@ mod tests {
             true,
             false,
             false,
-            false,
+            MacroMode::Smart,
             false,
             false,
         )
@@ -2674,7 +2946,7 @@ mod tests {
             true,
             false,
             false,
-            true,
+            MacroMode::None,
             false,
             false,
         )
@@ -2691,7 +2963,7 @@ mod tests {
             true,
             false,
             false,
-            false,
+            MacroMode::Smart,
             true,
             false,
         )
@@ -2710,7 +2982,7 @@ mod tests {
             true,
             false,
             false,
-            false,
+            MacroMode::Smart,
             false,
             true,
         )
@@ -2728,7 +3000,7 @@ mod tests {
             true,
             false,
             false,
-            false,
+            MacroMode::Smart,
             true,
             true,
         )
@@ -2746,7 +3018,7 @@ mod tests {
             false,
             true,
             false,
-            false,
+            MacroMode::Smart,
             false,
             false,
         )
@@ -2773,7 +3045,7 @@ mod tests {
             false,
             true,
             false,
-            false,
+            MacroMode::Smart,
             false,
             false,
         )
@@ -2794,7 +3066,7 @@ mod tests {
             true,
             true,
             false,
-            false,
+            MacroMode::Smart,
             false,
             false,
         )
@@ -2838,7 +3110,7 @@ mod tests {
             true,
             false,
             false,
-            false,
+            MacroMode::Smart,
             false,
             false,
         )
@@ -3136,7 +3408,7 @@ mod tests {
             true,
             false,
             false,
-            false,
+            MacroMode::Smart,
             false,
             false,
         )
@@ -3286,7 +3558,7 @@ mod tests {
                 false,
                 false,
                 false,
-                false,
+                MacroMode::Smart,
                 false,
                 false,
             )
@@ -3340,7 +3612,7 @@ mod tests {
                     false,
                     false,
                     false,
-                    false,
+                    MacroMode::Smart,
                     false,
                     false,
                 )
@@ -3598,7 +3870,7 @@ mod tests {
             false,
             false,
             false,
-            false,
+            MacroMode::Smart,
             false,
             false,
         )
@@ -3619,7 +3891,7 @@ mod tests {
             false,
             false,
             false,
-            false,
+            MacroMode::Smart,
             false,
             false,
         )
@@ -3638,7 +3910,7 @@ mod tests {
             false,
             false,
             false,
-            false,
+            MacroMode::Smart,
             false,
             false,
         )
@@ -3655,7 +3927,7 @@ mod tests {
             true,
             false,
             false,
-            false,
+            MacroMode::Smart,
             false,
             false,
         )
@@ -3675,7 +3947,7 @@ mod tests {
             true,
             false,
             false,
-            false,
+            MacroMode::Smart,
             false,
             false,
         )
@@ -3714,7 +3986,7 @@ mod tests {
             true,
             false,
             false,
-            false,
+            MacroMode::Smart,
             false,
             false,
         )
@@ -3989,7 +4261,7 @@ mod tests {
             true,
             false,
             true,
-            false,
+            MacroMode::Smart,
             false,
             false,
         )
@@ -4034,7 +4306,7 @@ mod tests {
             true,
             false,
             true,
-            false,
+            MacroMode::Smart,
             false,
             false,
         )
@@ -4060,7 +4332,7 @@ mod tests {
             true,
             false,
             true,
-            false,
+            MacroMode::Smart,
             false,
             false,
         )
@@ -4069,6 +4341,226 @@ mod tests {
         assert_eq!(
             val["items"][0]["parent_def"],
             "/mob/base/verb/say_hi [verbs.dm:2-3]"
+        );
+    }
+
+    #[test]
+    fn proc_macros_smart_filtering_nesting_and_deduplication() {
+        let (dir, _db, conn) = build_fixture(
+            "proc_macro_modes",
+            &[
+                (
+                    "code/defines.dm",
+                    indoc! {r#"
+                        #define TOX_TAG "toxin"
+                        #define PAREN_TAG ("co2")
+                        #define DEAD 3
+                        #define BIT_A (1<<0)
+                        #define BIT_MASK ((1<<0) | (1<<2))
+                        #define ALL_BITS (~0)
+                        #define MASK_24 ((1<<24) - 1)
+                        #define REAGENTS_METABOLISM 0.4
+                        #define REAGENTS_EFFECT_MULTIPLIER (REAGENTS_METABOLISM / 0.4)
+                        #define REM REAGENTS_EFFECT_MULTIPLIER
+                        #define NESTED_STR_HOLDER TOX_TAG
+                        #define SHORT_FN(x) ((x) * 2)
+                        #define LONG_FN(target, source) do { if(target) { target.remove_traits(source, DEAD); } } while(0)
+                    "#},
+                ),
+                (
+                    "code/worker.dm",
+                    indoc! {r#"
+                        #define LOCAL_TAG "local_only"
+                        #define LOCAL_MASK (1<<5)
+                        #define LOCAL_LONG_FN(a, b) do { if(a) { a.do_something_very_long_locally(b); } } while(0)
+
+                        /datum/worker/proc/step_one(target)
+                            var/t = TOX_TAG
+                            var/p = PAREN_TAG
+                            var/d = DEAD
+                            var/b = BIT_A | BIT_MASK | ALL_BITS | MASK_24
+                            var/r = REM
+                            var/n = NESTED_STR_HOLDER
+                            var/s = SHORT_FN(1)
+                            LONG_FN(target, "src")
+                            var/lt = LOCAL_TAG
+                            var/lm = LOCAL_MASK
+                            LOCAL_LONG_FN(target, 1)
+                            return list(t, p, d, b, r, n, s, lt, lm)
+
+                        /datum/worker/proc/step_two()
+                            return DEAD + REM
+
+                        /datum/worker/proc/only_omitted()
+                            return list(TOX_TAG, BIT_A)
+                    "#},
+                ),
+            ],
+        );
+
+        let opts = QueryOpts {
+            root: dir.path(),
+            json: false,
+            max_tokens: 4000,
+            fold_macros: &[],
+        };
+
+        // Smart mode: deduplicated [macros] at end, no [file:line], smart rules + nested expansion.
+        let smart = cmd_proc(
+            &conn,
+            &opts,
+            &[
+                "/datum/worker/step_one".to_owned(),
+                "/datum/worker/step_two".to_owned(),
+            ],
+            None,
+            None,
+            true,
+            false,
+            false,
+            MacroMode::Smart,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            smart.matches("[macros]").count(),
+            1,
+            "expected single deduplicated [macros] section:\n{smart}"
+        );
+        let (_, macros_sec) = smart.split_once("[macros]\n").unwrap();
+        // No [file:line] suffix in [macros] footer.
+        assert!(
+            !macros_sec.contains("code/defines.dm") && !macros_sec.contains("code/worker.dm"),
+            "unexpected [file:line] in [macros]:\n{macros_sec}"
+        );
+        // Rule 1: pure string literal macros omitted.
+        assert!(!macros_sec.contains("TOX_TAG ="));
+        assert!(!macros_sec.contains("PAREN_TAG ="));
+        // Rule 2: short functional macro kept with body; long functional macro signature-only with hint.
+        assert!(macros_sec.contains("  SHORT_FN(x) = "));
+        assert!(macros_sec.contains("  LONG_FN(target, source) = ...\n"));
+        assert!(
+            macros_sec
+                .contains("  [6 macros omitted (strings/bitmasks); use `dm-index macro <NAME>`]\n"),
+            "expected omitted macro count hint in:\n{macros_sec}"
+        );
+        assert!(!macros_sec.contains("remove_traits"));
+        // Rule 3: small integer kept; bit-shifts / bitmasks omitted.
+        assert!(macros_sec.contains("  DEAD = 3\n"));
+        assert!(!macros_sec.contains("BIT_A ="));
+        assert!(!macros_sec.contains("BIT_MASK ="));
+        assert!(!macros_sec.contains("ALL_BITS ="));
+        assert!(!macros_sec.contains("MASK_24 ="));
+        // Rule 4: local macros in same file exempt from rules 1, 2, 3.
+        assert!(macros_sec.contains("  LOCAL_TAG = \"local_only\"\n"));
+        assert!(macros_sec.contains("  LOCAL_MASK = "));
+        assert!(macros_sec.contains("  LOCAL_LONG_FN(a, b) = "));
+        // Nested macros: REM -> REAGENTS_EFFECT_MULTIPLIER -> REAGENTS_METABOLISM.
+        assert!(macros_sec.contains("  REM = REAGENTS_EFFECT_MULTIPLIER\n"));
+        assert!(macros_sec.contains("  REAGENTS_EFFECT_MULTIPLIER = "));
+        assert!(macros_sec.contains("  REAGENTS_METABOLISM = 0.4\n"));
+        // Nested pure-string macro (TOX_TAG inside NESTED_STR_HOLDER) is still filtered out.
+        assert!(macros_sec.contains("  NESTED_STR_HOLDER = TOX_TAG\n"));
+        assert!(!macros_sec.contains("  TOX_TAG ="));
+        // Deduplication: DEAD and REM appear only once even though both procs reference them.
+        assert_eq!(macros_sec.matches("  DEAD = 3\n").count(), 1);
+        assert_eq!(
+            macros_sec
+                .matches("  REM = REAGENTS_EFFECT_MULTIPLIER\n")
+                .count(),
+            1
+        );
+
+        // All mode: keeps string tags, bitmasks, full long functional macro bodies, and nested macros.
+        let all_out = cmd_proc(
+            &conn,
+            &opts,
+            &["/datum/worker/step_one".to_owned()],
+            None,
+            None,
+            true,
+            false,
+            false,
+            MacroMode::All,
+            false,
+            false,
+        )
+        .unwrap();
+        let (_, all_sec) = all_out.split_once("[macros]\n").unwrap();
+        assert!(all_sec.contains("  TOX_TAG = \"toxin\"\n"));
+        assert!(all_sec.contains("  BIT_A = "));
+        assert!(all_sec.contains("  ALL_BITS = "));
+        assert!(all_sec.contains("  LONG_FN(target, source) = "));
+        assert!(all_sec.contains("  REAGENTS_METABOLISM = 0.4\n"));
+
+        // None mode: omits [macros] completely.
+        let none_out = cmd_proc(
+            &conn,
+            &opts,
+            &["/datum/worker/step_one".to_owned()],
+            None,
+            None,
+            true,
+            false,
+            false,
+            MacroMode::None,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(!none_out.contains("[macros]"));
+
+        // Proc referencing only omitted macros still emits [macros] with omitted count hint.
+        let only_omitted = cmd_proc(
+            &conn,
+            &opts,
+            &["/datum/worker/only_omitted".to_owned()],
+            None,
+            None,
+            true,
+            false,
+            false,
+            MacroMode::Smart,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(
+            only_omitted.contains(
+                "[macros]\n  [2 macros omitted (strings/bitmasks); use `dm-index macro <NAME>`]\n"
+            ),
+            "expected omitted-only [macros] hint in:\n{only_omitted}"
+        );
+
+        // JSON mode under Smart: signature-only macro omits `body` field and reports omitted_macros count.
+        let jopts = QueryOpts {
+            root: dir.path(),
+            json: true,
+            max_tokens: 4000,
+            fold_macros: &[],
+        };
+        let json_out = cmd_proc(
+            &conn,
+            &jopts,
+            &["/datum/worker/step_one".to_owned()],
+            None,
+            None,
+            true,
+            false,
+            false,
+            MacroMode::Smart,
+            false,
+            false,
+        )
+        .unwrap();
+        let val: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+        assert_eq!(val["items"][0]["omitted_macros"], 6);
+        let macs = val["items"][0]["macros"].as_array().unwrap();
+        let long_fn = macs.iter().find(|m| m["name"] == "LONG_FN").unwrap();
+        assert!(
+            long_fn.get("body").is_none(),
+            "signature-only macro should omit body in JSON: {long_fn}"
         );
     }
 }

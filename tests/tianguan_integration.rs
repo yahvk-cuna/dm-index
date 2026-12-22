@@ -254,7 +254,7 @@ fn tianguan_modular_override_chain_type_and_proc_slicing() {
     assert!(macros_section.contains("REM = "));
     assert!(macros_section.contains("span_warning(t) = "));
 
-    // --raw --no-macros preserves comments/unfolded calls and omits [macros].
+    // --raw --macros none preserves comments/unfolded calls and omits [macros].
     let raw = run_ok(
         dm_index_cmd(repo.path(), &db)
             .args(["--dme", "tgstation.dme", "--fold-macro", "LANG"])
@@ -265,7 +265,8 @@ fn tianguan_modular_override_chain_type_and_proc_slicing() {
                 "rezadone",
                 "--code",
                 "--raw",
-                "--no-macros",
+                "--macros",
+                "none",
             ]),
     );
     assert!(raw.contains("zh i18n comment"));

@@ -114,9 +114,9 @@ pub enum Command {
         /// Include ..() parent proc implementations recursively
         #[arg(long)]
         with_parents: bool,
-        /// Omit the referenced [macros] footer in --code output
-        #[arg(long)]
-        no_macros: bool,
+        /// Control [macros] output in --code slices (smart, all, none)
+        #[arg(long, value_enum, default_value_t = MacroMode::Smart)]
+        macros: MacroMode,
         /// Keep comments in --code output (still folds --fold-macro)
         #[arg(long)]
         keep_comments: bool,
@@ -194,6 +194,17 @@ pub enum CacheCommand {
         #[arg(long)]
         dry_run: bool,
     },
+}
+
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, ValueEnum)]
+pub enum MacroMode {
+    /// Filter out string tags, bitmasks, and long functional macro bodies (keep local macros)
+    #[default]
+    Smart,
+    /// Include all referenced macros with full bodies
+    All,
+    /// Omit the [macros] footer
+    None,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
