@@ -1306,7 +1306,7 @@ fn find_immediate_parent_proc(conn: &Connection, pr: &ProcRow) -> Result<Option<
 }
 
 const SMART_FN_MACRO_MAX_CHARS: usize = 40;
-const MAX_NESTED_MACRO_DEPTH: usize = 4;
+pub const MAX_NESTED_MACRO_DEPTH: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MacroDisposition {
@@ -1404,6 +1404,7 @@ fn resolve_macros_recursive(
     macro_mode: MacroMode,
     proc_file: &str,
     depth: usize,
+    max_depth: usize,
     cache: &mut HashMap<String, Option<CachedMacro>>,
     seen: &mut HashSet<String>,
     out: &mut Vec<MacroSummary>,
@@ -1445,7 +1446,7 @@ fn resolve_macros_recursive(
                     file: cached.file,
                     line: cached.line,
                 });
-                if depth < MAX_NESTED_MACRO_DEPTH {
+                if depth < max_depth {
                     let param_names = macro_param_names(params_for_nested.as_deref());
                     let nested: Vec<(String, bool)> =
                         extract_candidate_macro_idents(&body_for_nested)
@@ -1461,6 +1462,7 @@ fn resolve_macros_recursive(
                         macro_mode,
                         proc_file,
                         depth + 1,
+                        max_depth,
                         cache,
                         seen,
                         out,
@@ -1492,6 +1494,7 @@ fn fetch_macros_on_demand(
         macro_mode,
         proc_file,
         0,
+        MAX_NESTED_MACRO_DEPTH,
         cache,
         &mut seen,
         &mut used,
@@ -2090,7 +2093,12 @@ fn build_proc_output_item(
     })
 }
 
-pub fn cmd_macro(conn: &Connection, opts: &QueryOpts, names: &[String]) -> Result<String> {
+pub fn cmd_macro(
+    conn: &Connection,
+    opts: &QueryOpts,
+    names: &[String],
+    depth: usize,
+) -> Result<String> {
     #[derive(Serialize)]
     struct MacroOut {
         name: String,
@@ -2098,6 +2106,18 @@ pub fn cmd_macro(conn: &Connection, opts: &QueryOpts, names: &[String]) -> Resul
         body: String,
         file: Option<String>,
         line: Option<i64>,
+    }
+
+    #[derive(Serialize)]
+    struct MacroJsonEnvelope {
+        truncated: bool,
+        total: usize,
+        shown: usize,
+        items: Vec<MacroOut>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        expanded: Vec<MacroSummary>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        missing: Vec<String>,
     }
 
     let mut out = Vec::new();
@@ -2127,8 +2147,94 @@ pub fn cmd_macro(conn: &Connection, opts: &QueryOpts, names: &[String]) -> Resul
         }
     }
 
+    let mut expanded = Vec::new();
+    if depth > 0 && !out.is_empty() {
+        let mut seen: HashSet<String> = out.iter().map(|m| m.name.clone()).collect();
+        let mut nested_candidates = Vec::new();
+        for m in &out {
+            let param_names = macro_param_names(m.params.as_deref());
+            for (ident, is_call) in extract_candidate_macro_idents(&m.body) {
+                if !param_names.contains(ident.as_str()) && !seen.contains(ident.as_str()) {
+                    nested_candidates.push((ident, is_call));
+                }
+            }
+        }
+        if !nested_candidates.is_empty() {
+            let mut cache = HashMap::new();
+            let mut omitted = Vec::new();
+            resolve_macros_recursive(
+                conn,
+                &nested_candidates,
+                MacroMode::All,
+                "",
+                1,
+                depth,
+                &mut cache,
+                &mut seen,
+                &mut expanded,
+                &mut omitted,
+            )?;
+        }
+    }
+
     if opts.json {
-        return pack_json_items_with_meta(out, Vec::new(), missing, opts.max_tokens);
+        let total = out.len();
+        let mut s = if opts.max_tokens == 0 {
+            serde_json::to_string(&MacroJsonEnvelope {
+                truncated: false,
+                total,
+                shown: total,
+                items: out,
+                expanded,
+                missing,
+            })?
+        } else {
+            let empty_env = MacroJsonEnvelope {
+                truncated: false,
+                total,
+                shown: total,
+                items: Vec::new(),
+                expanded: Vec::new(),
+                missing: missing.clone(),
+            };
+            let overhead = estimate_tokens(&serde_json::to_string(&empty_env)?) + 2;
+            let mut kept_items = Vec::new();
+            let mut used = overhead;
+            let mut truncated = false;
+            for item in out {
+                let ser = serde_json::to_string(&item)?;
+                let cost = estimate_tokens(&ser) + 1;
+                if !kept_items.is_empty() && used + cost > opts.max_tokens {
+                    truncated = true;
+                    break;
+                }
+                used += cost;
+                kept_items.push(item);
+            }
+            let mut kept_expanded = Vec::new();
+            if !truncated {
+                for exp in expanded {
+                    let ser = serde_json::to_string(&exp)?;
+                    let cost = estimate_tokens(&ser) + 1;
+                    if used + cost > opts.max_tokens {
+                        truncated = true;
+                        break;
+                    }
+                    used += cost;
+                    kept_expanded.push(exp);
+                }
+            }
+            serde_json::to_string(&MacroJsonEnvelope {
+                truncated,
+                total,
+                shown: kept_items.len(),
+                items: kept_items,
+                expanded: kept_expanded,
+                missing,
+            })?
+        };
+        s.push('\n');
+        return Ok(s);
     }
 
     let total_out = out.len();
@@ -2147,6 +2253,28 @@ pub fn cmd_macro(conn: &Connection, opts: &QueryOpts, names: &[String]) -> Resul
     }
     if !missing.is_empty() {
         budget.push_raw(&format!("not found: {}\n", missing.join(", ")));
+    }
+    if !expanded.is_empty() {
+        let mut header_pushed = false;
+        let header = "\n[macros]\n";
+        let header_cost = estimate_tokens(header);
+        for m in &expanded {
+            let line = format_macro_line(m);
+            let cost = estimate_tokens(&line);
+            let needed = if header_pushed {
+                cost
+            } else {
+                header_cost + cost
+            };
+            if opts.max_tokens > 0 && budget.used_tokens + needed > opts.max_tokens {
+                break;
+            }
+            if !header_pushed {
+                budget.push_raw(header);
+                header_pushed = true;
+            }
+            budget.push_raw(&line);
+        }
     }
     Ok(budget.finish("increase --max-tokens or query fewer macros"))
 }
@@ -2620,7 +2748,8 @@ mod tests {
         assert!(proc_out.contains("REM = 2.5"));
         assert!(proc_out.contains("/datum/reagent/proc/on_mob_life"));
 
-        let macro_out = cmd_macro(&conn, &opts, &["REM".to_owned()]).unwrap();
+        let macro_out =
+            cmd_macro(&conn, &opts, &["REM".to_owned()], MAX_NESTED_MACRO_DEPTH).unwrap();
         assert!(macro_out.contains("REM = 2.5"));
 
         let macro_refs = cmd_refs(&conn, &opts, "REM", Some(RefKind::Macro), None).unwrap();
@@ -3563,7 +3692,7 @@ mod tests {
                 false,
             )
             .unwrap(),
-            cmd_macro(&conn, &jopts, &["REM".to_owned()]).unwrap(),
+            cmd_macro(&conn, &jopts, &["REM".to_owned()], MAX_NESTED_MACRO_DEPTH).unwrap(),
             cmd_refs(&conn, &jopts, "REM", None, None).unwrap(),
             cmd_children(&conn, &jopts, "/datum/unique_ok", None).unwrap(),
         ];
@@ -3621,7 +3750,13 @@ mod tests {
             (
                 "macro",
                 "NO_SUCH",
-                cmd_macro(&conn, &jopts, &["NO_SUCH".to_owned()]).unwrap(),
+                cmd_macro(
+                    &conn,
+                    &jopts,
+                    &["NO_SUCH".to_owned()],
+                    MAX_NESTED_MACRO_DEPTH,
+                )
+                .unwrap(),
             ),
         ] {
             assert!(
@@ -3663,6 +3798,7 @@ mod tests {
             &conn,
             &jopts,
             &["REM".to_owned(), "MISSING_MACRO".to_owned()],
+            MAX_NESTED_MACRO_DEPTH,
         )
         .unwrap();
         let mc: serde_json::Value = serde_json::from_str(&mac).unwrap();
@@ -4227,7 +4363,13 @@ mod tests {
         assert_eq!(ov_files, vec!["b.dm", "a.dm"]);
 
         // 4. cmd_macro must list NESTED_VAL definitions in true chronological order: 1 -> 2 -> 3.
-        let macro_json = cmd_macro(&conn, &jopts, &["NESTED_VAL".to_owned()]).unwrap();
+        let macro_json = cmd_macro(
+            &conn,
+            &jopts,
+            &["NESTED_VAL".to_owned()],
+            MAX_NESTED_MACRO_DEPTH,
+        )
+        .unwrap();
         let macro_val: serde_json::Value = serde_json::from_str(&macro_json).unwrap();
         let bodies: Vec<&str> = macro_val["items"]
             .as_array()
@@ -4562,5 +4704,101 @@ mod tests {
             long_fn.get("body").is_none(),
             "signature-only macro should omit body in JSON: {long_fn}"
         );
+    }
+
+    #[test]
+    fn macro_cmd_expands_nested_macros_with_depth_control() {
+        let (_dir, _db, conn) = build_fixture(
+            "macro_cmd_expand",
+            &[(
+                "code/defines.dm",
+                r#"#define TAG_STR "toxin"
+#define BIT_MASK (1<<3)
+#define REAGENTS_METABOLISM 0.2
+#define SSMOBS_DT (SSmobs.wait/10)
+#define REAGENTS_EFFECT_MULTIPLIER (1/(REAGENTS_METABOLISM * SSMOBS_DT))
+#define REM REAGENTS_EFFECT_MULTIPLIER
+#define WITH_EXTRAS (TAG_STR + BIT_MASK)
+"#,
+            )],
+        );
+        let opts = QueryOpts {
+            root: _dir.path(),
+            json: false,
+            max_tokens: 2000,
+            fold_macros: &[],
+        };
+
+        // Default depth (4): expands full chain under [macros] footer like `proc`.
+        let out = cmd_macro(&conn, &opts, &["REM".to_owned()], MAX_NESTED_MACRO_DEPTH).unwrap();
+        assert!(out.starts_with("REM = REAGENTS_EFFECT_MULTIPLIER  [code/defines.dm:6]\n"));
+        assert!(
+            out.contains("\n[macros]\n"),
+            "missing [macros] footer:\n{out}"
+        );
+        let (_, footer) = out.split_once("\n[macros]\n").unwrap();
+        assert!(
+            !footer.contains("code/defines.dm"),
+            "unexpected [file:line] in footer:\n{footer}"
+        );
+        assert!(
+            footer
+                .contains("  REAGENTS_EFFECT_MULTIPLIER = (1/(REAGENTS_METABOLISM * SSMOBS_DT))\n")
+        );
+        assert!(footer.contains("  REAGENTS_METABOLISM = 0.2\n"));
+        assert!(footer.contains("  SSMOBS_DT = (SSmobs.wait/10)\n"));
+
+        // depth = 0: disables expansion.
+        let d0 = cmd_macro(&conn, &opts, &["REM".to_owned()], 0).unwrap();
+        assert!(!d0.contains("[macros]"), "depth 0 should not expand:\n{d0}");
+
+        // depth = 1: only first hop.
+        let d1 = cmd_macro(&conn, &opts, &["REM".to_owned()], 1).unwrap();
+        let (_, d1_footer) = d1.split_once("\n[macros]\n").unwrap();
+        assert!(d1_footer.contains("  REAGENTS_EFFECT_MULTIPLIER = "));
+        assert!(!d1_footer.contains("  REAGENTS_METABOLISM = "));
+        assert!(!d1_footer.contains("  SSMOBS_DT = "));
+
+        // Nested expansion uses MacroMode::All (does not drop string tags or bitmasks).
+        let extras = cmd_macro(
+            &conn,
+            &opts,
+            &["WITH_EXTRAS".to_owned()],
+            MAX_NESTED_MACRO_DEPTH,
+        )
+        .unwrap();
+        let (_, extras_footer) = extras.split_once("\n[macros]\n").unwrap();
+        assert!(extras_footer.contains("  TAG_STR = \"toxin\"\n"));
+        assert!(extras_footer.contains("  BIT_MASK = "));
+
+        // JSON keeps direct matches in `items` and nested macros in `expanded`.
+        let jopts = QueryOpts {
+            root: _dir.path(),
+            json: true,
+            max_tokens: 2000,
+            fold_macros: &[],
+        };
+        let jout = cmd_macro(&conn, &jopts, &["REM".to_owned()], MAX_NESTED_MACRO_DEPTH).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&jout).unwrap();
+        assert_eq!(val["items"].as_array().unwrap().len(), 1);
+        assert_eq!(val["items"][0]["name"], "REM");
+        let exp_names: Vec<&str> = val["expanded"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            exp_names,
+            vec![
+                "REAGENTS_EFFECT_MULTIPLIER",
+                "REAGENTS_METABOLISM",
+                "SSMOBS_DT"
+            ]
+        );
+
+        let jd0 = cmd_macro(&conn, &jopts, &["REM".to_owned()], 0).unwrap();
+        let val0: serde_json::Value = serde_json::from_str(&jd0).unwrap();
+        assert!(val0.get("expanded").is_none());
     }
 }

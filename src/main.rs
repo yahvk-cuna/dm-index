@@ -237,7 +237,7 @@ fn run() -> Result<()> {
             *keep_comments || *raw,
             *no_fold || *raw,
         )?,
-        Command::Macro { names } => cmd_macro(&conn, &opts, names)?,
+        Command::Macro { names, depth } => cmd_macro(&conn, &opts, names, *depth)?,
         Command::Refs { symbol, kind, file } => {
             cmd_refs(&conn, &opts, symbol, *kind, file.as_deref())?
         }

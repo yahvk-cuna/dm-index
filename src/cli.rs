@@ -133,6 +133,9 @@ pub enum Command {
         /// One or more macro names
         #[arg(required = true)]
         names: Vec<String>,
+        /// Maximum nesting depth for expanding referenced macros (0 = disable)
+        #[arg(long, default_value_t = crate::query::MAX_NESTED_MACRO_DEPTH)]
+        depth: usize,
     },
 
     /// Find references to a type path, proc, macro/signal, or member var
