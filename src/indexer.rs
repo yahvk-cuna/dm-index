@@ -8,8 +8,8 @@ use dreammaker as dm;
 use rusqlite::{Connection, params};
 
 use crate::db::{
-    SCHEMA_VERSION, create_indexes, create_schema, file_mtime_secs, git_head_commit,
-    normalize_rel_path,
+    IndexBuildLock, SCHEMA_VERSION, create_indexes, create_schema, file_mtime_secs,
+    git_head_commit, is_index_stale, normalize_rel_path,
 };
 use crate::slicer::{
     LexedSource, extract_macro_arg_refs_in_lex, extract_var_raw_expr_in_lex, last_code_line_in_lex,
@@ -287,6 +287,45 @@ fn find_var_initializer_range(
                 r.end.column.saturating_sub(r.start.column),
             )
         })
+}
+
+#[derive(Debug)]
+pub enum EnsureIndexResult {
+    UpToDate,
+    WaitedAndUpToDate,
+    Built(IndexStats),
+}
+
+pub fn ensure_index(
+    ctx: dm::Context,
+    dme_path: PathBuf,
+    root: &Path,
+    db_path: &Path,
+    force: bool,
+    on_wait: impl FnOnce(),
+    on_build_start: impl FnOnce(),
+) -> Result<EnsureIndexResult> {
+    if !force && !is_index_stale(db_path, root, &dme_path)? {
+        return Ok(EnsureIndexResult::UpToDate);
+    }
+
+    let mut waited = false;
+    let _lock = IndexBuildLock::acquire(db_path, |_| {
+        waited = true;
+        on_wait();
+    })?;
+
+    if !force && !is_index_stale(db_path, root, &dme_path)? {
+        return Ok(if waited {
+            EnsureIndexResult::WaitedAndUpToDate
+        } else {
+            EnsureIndexResult::UpToDate
+        });
+    }
+
+    on_build_start();
+    let stats = build_index_with_context(ctx, dme_path, root, db_path)?;
+    Ok(EnsureIndexResult::Built(stats))
 }
 
 #[cfg(test)]
@@ -948,5 +987,45 @@ mod tests {
         assert!(dump_refs.contains(&("drop_location".to_owned(), "proc".to_owned(), 24)));
         assert!(dump_refs.contains(&("/turf".to_owned(), "type".to_owned(), 25)));
         assert!(!dump_refs.iter().any(|(s, _, _)| s == "dump"));
+    }
+
+    #[test]
+    fn concurrent_ensure_index_builds_only_once() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = tempfile::tempdir().expect("create temp dir");
+        fs::write(dir.path().join("a.dm"), "/datum/foo\n/datum/bar\n").unwrap();
+        fs::write(dir.path().join("a.dme"), "#include \"a.dm\"\n").unwrap();
+        let db_path = dir.path().join("idx.sqlite");
+
+        let thread_count = 3;
+        let barrier = Arc::new(Barrier::new(thread_count));
+        let mut handles = Vec::new();
+
+        for _ in 0..thread_count {
+            let root = dir.path().to_path_buf();
+            let db = db_path.clone();
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let (ctx, dme_path) = prepare_context(&root, None).expect("prepare_context");
+                b.wait();
+                ensure_index(ctx, dme_path, &root, &db, false, || {}, || {})
+                    .expect("ensure_index succeeds")
+            }));
+        }
+
+        let mut built_count = 0usize;
+        let mut skipped_count = 0usize;
+        for h in handles {
+            match h.join().unwrap() {
+                EnsureIndexResult::Built(_) => built_count += 1,
+                EnsureIndexResult::UpToDate | EnsureIndexResult::WaitedAndUpToDate => {
+                    skipped_count += 1;
+                }
+            }
+        }
+
+        assert_eq!(built_count, 1, "exactly one thread should build the index");
+        assert_eq!(skipped_count, thread_count - 1);
     }
 }

@@ -15,11 +15,27 @@ use crate::db::{
     cmd_cache_clear, cmd_cache_ls, cmd_cache_prune, default_db_path, git_head_commit, git_is_dirty,
     is_index_stale, open_readonly,
 };
-use crate::indexer::{build_index_with_context, prepare_context};
+use crate::indexer::{EnsureIndexResult, ensure_index, prepare_context};
 use crate::query::{
     IndexStatusJson, QueryOpts, cmd_children, cmd_file, cmd_find, cmd_macro, cmd_proc, cmd_refs,
     cmd_sql, cmd_status, cmd_type,
 };
+
+fn print_up_to_date(cli: &Cli, db_path: &std::path::Path) -> Result<()> {
+    if cli.json {
+        let conn = open_readonly(db_path)?;
+        let opts = QueryOpts {
+            root: cli.root.as_path(),
+            json: true,
+            max_tokens: cli.max_tokens,
+            fold_macros: &cli.fold_macros,
+        };
+        print!("{}", cmd_status(&conn, &opts, db_path)?);
+    } else {
+        println!("index up-to-date: {}", db_path.display());
+    }
+    Ok(())
+}
 
 fn run() -> Result<()> {
     let cli = Cli::parse();
@@ -42,22 +58,25 @@ fn run() -> Result<()> {
 
     if let Command::Index { force } = &cli.command {
         let (ctx, dme_path) = prepare_context(root, cli.dme.as_deref())?;
-        if !force && !is_index_stale(&db_path, root, &dme_path)? {
-            if cli.json {
-                let conn = open_readonly(&db_path)?;
-                let opts = QueryOpts {
-                    root,
-                    json: true,
-                    max_tokens: cli.max_tokens,
-                    fold_macros: &cli.fold_macros,
-                };
-                print!("{}", cmd_status(&conn, &opts, &db_path)?);
-            } else {
-                println!("index up-to-date: {}", db_path.display());
+        let stats = match ensure_index(
+            ctx,
+            dme_path,
+            root,
+            &db_path,
+            *force,
+            || {
+                eprintln!(
+                    "dm-index: waiting for ongoing index build at {}...",
+                    db_path.display()
+                );
+            },
+            || {},
+        )? {
+            EnsureIndexResult::UpToDate | EnsureIndexResult::WaitedAndUpToDate => {
+                return print_up_to_date(&cli, &db_path);
             }
-            return Ok(());
-        }
-        let stats = build_index_with_context(ctx, dme_path, root, &db_path)?;
+            EnsureIndexResult::Built(stats) => stats,
+        };
         if cli.json {
             let head = git_head_commit(root).unwrap_or_default();
             let status = IndexStatusJson {
@@ -98,15 +117,29 @@ fn run() -> Result<()> {
     // Auto-build or refresh stale index for query commands unless --no-auto-index or status.
     if !matches!(cli.command, Command::Status) {
         let (ctx, dme_path) = prepare_context(root, cli.dme.as_deref())?;
-        if is_index_stale(&db_path, root, &dme_path)? {
-            if cli.no_auto_index {
+        if cli.no_auto_index {
+            if is_index_stale(&db_path, root, &dme_path)? {
                 return Err(anyhow!(
                     "index missing or stale at {} (run `dm-index index`)",
                     db_path.display()
                 ));
             }
-            eprintln!("dm-index: building index at {}...", db_path.display());
-            let stats = build_index_with_context(ctx, dme_path, root, &db_path)?;
+        } else if let EnsureIndexResult::Built(stats) = ensure_index(
+            ctx,
+            dme_path,
+            root,
+            &db_path,
+            false,
+            || {
+                eprintln!(
+                    "dm-index: waiting for ongoing index build at {}...",
+                    db_path.display()
+                );
+            },
+            || {
+                eprintln!("dm-index: building index at {}...", db_path.display());
+            },
+        )? {
             eprintln!(
                 "dm-index: indexed {} ({} types, {} procs, {} macros) in {}ms",
                 stats.dme_rel,

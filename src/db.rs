@@ -98,6 +98,73 @@ pub fn file_mtime_secs(path: &Path) -> Option<String> {
     Some(dur.as_secs().to_string())
 }
 
+pub fn lock_path_for(db_path: &Path) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
+pub struct IndexBuildLock {
+    file: fs::File,
+}
+
+impl IndexBuildLock {
+    pub fn acquire(db_path: &Path, on_wait: impl FnOnce(&Path)) -> Result<Self> {
+        let lock_path = lock_path_for(db_path);
+        let parent = lock_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create dir {}", parent.display()))?;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .with_context(|| format!("failed to open lock file {}", lock_path.display()))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self { file }),
+            Err(fs::TryLockError::WouldBlock) => {
+                on_wait(&lock_path);
+                file.lock().with_context(|| {
+                    format!("failed to acquire lock on {}", lock_path.display())
+                })?;
+                Ok(Self { file })
+            }
+            Err(fs::TryLockError::Error(e)) => {
+                Err(e).with_context(|| format!("failed to acquire lock on {}", lock_path.display()))
+            }
+        }
+    }
+}
+
+impl Drop for IndexBuildLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+fn try_remove_companion_lock(sqlite_path: &Path) {
+    let lock_path = lock_path_for(sqlite_path);
+    try_remove_unlocked_lock_file(&lock_path);
+}
+
+fn try_remove_unlocked_lock_file(lock_path: &Path) {
+    let Ok(file) = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(lock_path)
+    else {
+        return;
+    };
+    if file.try_lock().is_ok() {
+        let _ = fs::remove_file(lock_path);
+        let _ = file.unlock();
+    }
+}
+
 pub fn open_readonly(db_path: &Path) -> Result<Connection> {
     let conn = Connection::open_with_flags(
         db_path,
@@ -471,6 +538,9 @@ pub fn cmd_cache_prune(dry_run: bool, older_than_days: Option<u64>, json: bool) 
         if let Some(reason) = reason {
             if !dry_run {
                 fs::remove_file(&e.path).with_context(|| format!("failed to remove {}", e.path))?;
+                if e.status != CacheEntryStatus::Temp {
+                    try_remove_companion_lock(Path::new(&e.path));
+                }
             }
             removed.push(CacheRemovedItem {
                 path: e.path,
@@ -492,6 +562,9 @@ pub fn cmd_cache_clear(dry_run: bool, json: bool) -> Result<String> {
     for e in entries {
         if !dry_run {
             fs::remove_file(&e.path).with_context(|| format!("failed to remove {}", e.path))?;
+            if e.status != CacheEntryStatus::Temp {
+                try_remove_companion_lock(Path::new(&e.path));
+            }
         }
         removed.push(CacheRemovedItem {
             path: e.path,
@@ -501,7 +574,28 @@ pub fn cmd_cache_clear(dry_run: bool, json: bool) -> Result<String> {
         });
     }
 
+    if !dry_run && cache_dir.exists() {
+        remove_stray_lock_files(&cache_dir);
+    }
+
     format_clean_output(&cache_dir, dry_run, removed, json)
+}
+
+fn remove_stray_lock_files(cache_dir: &Path) {
+    let Ok(read_dir) = fs::read_dir(cache_dir) else {
+        return;
+    };
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        if entry.metadata().is_ok_and(|m| m.is_file())
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| name.ends_with(".sqlite.lock") && !name.starts_with('.'))
+        {
+            try_remove_unlocked_lock_file(&path);
+        }
+    }
 }
 
 fn format_clean_output(
@@ -664,5 +758,96 @@ mod tests {
             plan.contains("USING INDEX idx_types_file"),
             "query plan did not use idx_types_file: {plan}"
         );
+    }
+
+    #[test]
+    fn index_build_lock_blocks_until_dropped() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = temp_dir();
+        let db_path = dir.path().join("idx.sqlite");
+        let lock = IndexBuildLock::acquire(&db_path, |_| panic!("first lock must not wait"))
+            .expect("first lock succeeds");
+        assert!(lock_path_for(&db_path).exists());
+
+        let (waiting_tx, waiting_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let db_path_thread = db_path.clone();
+
+        let handle = std::thread::spawn(move || {
+            let _lock2 = IndexBuildLock::acquire(&db_path_thread, |_| {
+                waiting_tx.send(()).unwrap();
+            })
+            .expect("second lock succeeds after first drops");
+            done_tx.send(()).unwrap();
+        });
+
+        waiting_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("second thread should block and call on_wait");
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "second thread must not acquire lock while first is held"
+        );
+
+        drop(lock);
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("second thread should acquire lock after drop");
+        handle.join().unwrap();
+        assert!(
+            lock_path_for(&db_path).exists(),
+            "lock file must not be unlinked on drop"
+        );
+    }
+
+    #[test]
+    fn try_remove_companion_lock_removes_unlocked_and_skips_locked() {
+        let dir = temp_dir();
+        let db_path = dir.path().join("repo.sqlite");
+        let lock_path = lock_path_for(&db_path);
+
+        let lock = IndexBuildLock::acquire(&db_path, |_| {}).unwrap();
+        assert!(lock_path.exists());
+
+        try_remove_companion_lock(&db_path);
+        assert!(
+            lock_path.exists(),
+            "locked companion file must not be removed"
+        );
+
+        drop(lock);
+        try_remove_companion_lock(&db_path);
+        assert!(
+            !lock_path.exists(),
+            "unlocked companion file should be removed"
+        );
+    }
+
+    #[test]
+    fn remove_stray_lock_files_cleans_only_unlocked_sqlite_locks() {
+        let dir = temp_dir();
+        let stray_db = dir.path().join("stray.sqlite");
+        let stray_lock = lock_path_for(&stray_db);
+        fs::write(&stray_lock, "").unwrap();
+
+        let busy_db = dir.path().join("busy.sqlite");
+        let busy_lock_guard = IndexBuildLock::acquire(&busy_db, |_| {}).unwrap();
+        let busy_lock = lock_path_for(&busy_db);
+
+        let unrelated = dir.path().join("notes.lock");
+        fs::write(&unrelated, "").unwrap();
+
+        remove_stray_lock_files(dir.path());
+
+        assert!(
+            !stray_lock.exists(),
+            "stray unlocked lock should be removed"
+        );
+        assert!(busy_lock.exists(), "busy lock must be kept");
+        assert!(unrelated.exists(), "unrelated lock file must be kept");
+
+        drop(busy_lock_guard);
     }
 }
