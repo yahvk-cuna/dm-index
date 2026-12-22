@@ -108,6 +108,9 @@ pub enum Command {
         /// Slice and print the proc body from source
         #[arg(long)]
         code: bool,
+        /// Compute a normalized XXH3-64 fingerprint of each proc body (ignores comments, whitespace, and --fold-macro args)
+        #[arg(long)]
+        hash: bool,
         /// Include ..() parent proc implementations recursively
         #[arg(long)]
         with_parents: bool,

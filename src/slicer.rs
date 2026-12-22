@@ -4,6 +4,7 @@ use std::sync::OnceLock;
 use dm::Token;
 use dm::lexer::{Punctuation, Token};
 use dreammaker as dm;
+use xxhash_rust::xxh3::xxh3_64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtractedRef {
@@ -656,6 +657,20 @@ pub fn extract_var_raw_expr_in_lex(lex: &LexedSource, line_1based: usize) -> Opt
     }
 }
 
+/// Compute a normalized XXH3-64 fingerprint (`xxh3:<16-hex-chars>`) for an already-sliced
+/// proc body. Collapses whitespace runs per line and drops empty lines so formatting edits do not
+/// perturb the hash.
+pub fn hash_proc_code(code: &str) -> String {
+    let normalized = code
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let digest = xxh3_64(normalized.as_bytes());
+    format!("xxh3:{digest:016x}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -806,5 +821,69 @@ mod tests {
                 ("REAL_MACRO".to_owned(), false),
             ]
         );
+    }
+
+    #[test]
+    fn hash_proc_code_ignores_comments_whitespace_and_folded_macro_keys() {
+        let fold = vec!["LANG".to_owned()];
+        let v1_lines: Vec<String> = indoc! {r#"
+            /datum/reagent/medicine/foo/on_mob_life(M, dt, ratio)
+            	// old comment
+            	M.adjust_brute_loss(-2 * ratio * dt)
+            	to_chat(M, LANG("datum.111", null))
+        "#}
+        .lines()
+        .map(ToOwned::to_owned)
+        .collect();
+        let v2_lines: Vec<String> = indoc! {r#"
+            /datum/reagent/medicine/foo/on_mob_life(M, dt, ratio)
+            	/* reformatted block comment */
+            	M.adjust_brute_loss(-2 *   ratio * dt)
+
+            	to_chat(M, LANG("datum.999", null))
+        "#}
+        .lines()
+        .map(ToOwned::to_owned)
+        .collect();
+        let v3_lines: Vec<String> = indoc! {r#"
+            /datum/reagent/medicine/foo/on_mob_life(M, dt, ratio)
+            	M.adjust_brute_loss(-3 * ratio * dt)
+            	to_chat(M, LANG("datum.999", null))
+        "#}
+        .lines()
+        .map(ToOwned::to_owned)
+        .collect();
+
+        let h1 = hash_proc_code(&slice_proc_code(
+            &v1_lines,
+            1,
+            v1_lines.len(),
+            false,
+            false,
+            &fold,
+        ));
+        let h2 = hash_proc_code(&slice_proc_code(
+            &v2_lines,
+            1,
+            v2_lines.len(),
+            false,
+            false,
+            &fold,
+        ));
+        let h3 = hash_proc_code(&slice_proc_code(
+            &v3_lines,
+            1,
+            v3_lines.len(),
+            false,
+            false,
+            &fold,
+        ));
+
+        assert!(
+            h1.starts_with("xxh3:") && h1.len() == 21,
+            "unexpected hash format: {h1}"
+        );
+        assert_eq!(h1, h2);
+        assert_ne!(h1, h3);
     }
 }

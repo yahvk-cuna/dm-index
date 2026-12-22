@@ -13,7 +13,7 @@ use crate::cli::{RefKind, SymbolKind};
 use crate::db::{get_meta, git_head_commit, git_is_dirty, is_index_stale, normalize_rel_path};
 use crate::format::{TokenBudget, estimate_tokens};
 use crate::slicer::{
-    expand_unclosed_call_end_line, extract_candidate_macro_idents, slice_proc_code,
+    expand_unclosed_call_end_line, extract_candidate_macro_idents, hash_proc_code, slice_proc_code,
 };
 
 pub struct QueryOpts<'a> {
@@ -1169,6 +1169,8 @@ struct ProcOutputItem {
     override_index: i64,
     has_parent_call: bool,
     parent_def: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hash: Option<String>,
     code: Option<String>,
     macros: Vec<MacroSummary>,
 }
@@ -1353,6 +1355,7 @@ pub fn cmd_proc(
     owner_filter: Option<&str>,
     file_filter: Option<&str>,
     code: bool,
+    include_hash: bool,
     with_parents: bool,
     no_macros: bool,
     keep_comments: bool,
@@ -1365,6 +1368,7 @@ pub fn cmd_proc(
         owner_filter,
         file_filter,
         code,
+        include_hash,
         with_parents,
         no_macros,
         keep_comments,
@@ -1426,6 +1430,7 @@ fn cmd_proc_inner(
     owner_filter: Option<&str>,
     file_filter: Option<&str>,
     code: bool,
+    include_hash: bool,
     with_parents: bool,
     no_macros: bool,
     keep_comments: bool,
@@ -1601,6 +1606,7 @@ fn cmd_proc_inner(
                 opts,
                 pr,
                 want_code,
+                include_hash,
                 no_macros,
                 keep_comments,
                 no_fold,
@@ -1652,6 +1658,7 @@ fn cmd_proc_inner(
             opts,
             pr,
             want_code,
+            include_hash,
             no_macros,
             keep_comments,
             no_fold,
@@ -1665,16 +1672,20 @@ fn cmd_proc_inner(
         } else {
             String::new()
         };
+        let hash_tag = item
+            .hash
+            .as_deref()
+            .map(|h| format!("  [{h}]"))
+            .unwrap_or_default();
         let header_prefix = if item.code.is_some() { "=== " } else { "" };
         let mut block = format!(
-            "{header_prefix}{}/{kind}/{}({})  [{}:{}-{}]{}\n",
+            "{header_prefix}{}/{kind}/{}({})  [{}:{}-{}]{ov_tag}{hash_tag}\n",
             display_owner(&item.owner),
             item.name,
             item.params,
             item.file,
             item.line_start,
             item.line_end,
-            ov_tag
         );
         if let Some(pdef) = &item.parent_def {
             block.push_str(&format!("  ..() -> {pdef}\n"));
@@ -1719,6 +1730,7 @@ fn build_proc_output_item(
     opts: &QueryOpts,
     pr: ProcRow,
     want_code: bool,
+    include_hash: bool,
     no_macros: bool,
     keep_comments: bool,
     no_fold: bool,
@@ -1742,7 +1754,7 @@ fn build_proc_output_item(
     };
 
     let mut effective_line_end = pr.line_end;
-    let (sliced, macros_used) = if want_code {
+    let (hash, sliced, macros_used) = if want_code || include_hash {
         if !file_cache.contains_key(&pr.file)
             && let Ok(lines) = read_source_lines(opts.root, &pr.file)
         {
@@ -1761,20 +1773,25 @@ fn build_proc_output_item(
                 no_fold,
                 opts.fold_macros,
             );
-            let used = if !no_macros {
-                let candidates = extract_candidate_macro_idents(&code_str);
-                let (u, loaded) = fetch_macros_on_demand(conn, &candidates, macro_cache)?;
-                stats.macros_loaded += loaded;
-                u
+            let proc_hash = include_hash.then(|| hash_proc_code(&code_str));
+            if want_code {
+                let used = if !no_macros {
+                    let candidates = extract_candidate_macro_idents(&code_str);
+                    let (u, loaded) = fetch_macros_on_demand(conn, &candidates, macro_cache)?;
+                    stats.macros_loaded += loaded;
+                    u
+                } else {
+                    Vec::new()
+                };
+                (proc_hash, Some(code_str), used)
             } else {
-                Vec::new()
-            };
-            (Some(code_str), used)
+                (proc_hash, None, Vec::new())
+            }
         } else {
-            (None, Vec::new())
+            (None, None, Vec::new())
         }
     } else {
-        (None, Vec::new())
+        (None, None, Vec::new())
     };
 
     Ok(ProcOutputItem {
@@ -1788,6 +1805,7 @@ fn build_proc_output_item(
         override_index: pr.override_index,
         has_parent_call: pr.has_parent_call,
         parent_def,
+        hash,
         code: sliced,
         macros: macros_used,
     })
@@ -2309,6 +2327,7 @@ mod tests {
             Some("heal"),
             None,
             true,
+            false,
             true,
             false,
             false,
@@ -2550,6 +2569,7 @@ mod tests {
             Some("heal"),
             None,
             true,
+            false,
             true,
             false,
             false,
@@ -2577,6 +2597,7 @@ mod tests {
             Some("heal"),
             None,
             true,
+            false,
             true,
             false,
             false,
@@ -2628,6 +2649,7 @@ mod tests {
             false,
             false,
             false,
+            false,
         )
         .unwrap();
         assert!(!normal.contains("inline explanation"));
@@ -2644,6 +2666,7 @@ mod tests {
             None,
             true,
             false,
+            false,
             true,
             false,
             false,
@@ -2659,6 +2682,7 @@ mod tests {
             None,
             None,
             true,
+            false,
             false,
             false,
             true,
@@ -2680,6 +2704,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             true,
         )
         .unwrap();
@@ -2696,12 +2721,86 @@ mod tests {
             true,
             false,
             false,
+            false,
             true,
             true,
         )
         .unwrap();
         assert!(raw.contains("inline explanation"));
         assert!(raw.contains("LANG(\"datum.9999\", \"Applied\")"));
+
+        // --hash alone emits a normalized fingerprint without code or macros.
+        let hash_only = cmd_proc(
+            &conn,
+            &opts,
+            &["run".to_owned()],
+            Some("sample"),
+            None,
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(
+            hash_only.contains("[xxh3:"),
+            "expected hash tag:\n{hash_only}"
+        );
+        assert!(!hash_only.contains("LANG("));
+        assert!(!hash_only.contains("[macros]"));
+
+        let jopts = QueryOpts {
+            root: dir.path(),
+            json: true,
+            max_tokens: 2000,
+            fold_macros: &fold,
+        };
+        let hash_only_json = cmd_proc(
+            &conn,
+            &jopts,
+            &["run".to_owned()],
+            Some("sample"),
+            None,
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        let parsed_only: serde_json::Value = serde_json::from_str(&hash_only_json).unwrap();
+        let item_only = &parsed_only["items"][0];
+        let hash_val = item_only["hash"].as_str().expect("hash field missing");
+        assert!(hash_val.starts_with("xxh3:") && hash_val.len() == 21);
+        assert!(item_only["code"].is_null());
+        assert_eq!(item_only["macros"].as_array().unwrap().len(), 0);
+
+        let hash_code_json = cmd_proc(
+            &conn,
+            &jopts,
+            &["run".to_owned()],
+            Some("sample"),
+            None,
+            true,
+            true,
+            false,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        let parsed_code: serde_json::Value = serde_json::from_str(&hash_code_json).unwrap();
+        let item_code = &parsed_code["items"][0];
+        assert_eq!(item_code["hash"].as_str(), Some(hash_val));
+        assert!(
+            item_code["code"]
+                .as_str()
+                .unwrap()
+                .contains("LANG(\"Applied\")")
+        );
     }
 
     #[test]
@@ -2730,6 +2829,7 @@ mod tests {
             None,
             None,
             true,
+            false,
             false,
             false,
             false,
@@ -3031,6 +3131,7 @@ mod tests {
             false,
             false,
             false,
+            false,
         )
         .unwrap();
         let (_, macros_section) = proc_out
@@ -3173,6 +3274,7 @@ mod tests {
                 false,
                 false,
                 false,
+                false,
             )
             .unwrap(),
             cmd_macro(&conn, &jopts, &["REM".to_owned()]).unwrap(),
@@ -3221,6 +3323,7 @@ mod tests {
                     &["no_such".to_owned()],
                     None,
                     None,
+                    false,
                     false,
                     false,
                     false,
@@ -3483,6 +3586,7 @@ mod tests {
             false,
             false,
             false,
+            false,
         )
         .unwrap();
         assert!(exact.contains("/datum/reagent/proc/on_mob_life"));
@@ -3498,6 +3602,7 @@ mod tests {
             &["on_mob_life".to_owned()],
             Some("/datum/reagent/*"),
             None,
+            false,
             false,
             false,
             false,
@@ -3521,6 +3626,7 @@ mod tests {
             false,
             false,
             false,
+            false,
         )
         .unwrap();
         assert!(sub.contains("/datum/reagent/medicine/proc/on_mob_life"));
@@ -3533,6 +3639,7 @@ mod tests {
             Some("/datum/reagent/inverse/sal_acid"),
             None,
             true,
+            false,
             false,
             false,
             false,
@@ -3552,6 +3659,7 @@ mod tests {
             Some("/datum/reagent/inverse/sal_acid"),
             None,
             true,
+            false,
             false,
             false,
             false,
@@ -3590,6 +3698,7 @@ mod tests {
             None,
             None,
             true,
+            false,
             false,
             false,
             false,

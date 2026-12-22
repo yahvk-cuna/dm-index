@@ -52,6 +52,7 @@ Accepts bare proc names (`on_mob_life`) or qualified paths (`/datum/reagent/proc
   - Otherwise (substring): `--owner lidocaine` matches case-insensitively.
 - `--file <SUBSTR>`: Filter by relative file path substring (e.g. `--file modular_`).
 - `--code`: Slice the proc body (strips comments by default, applies `--fold-macro`, expands multi-line macro calls to their closing `)`, and appends a `[macros]` table of referenced macros).
+- `--hash`: Compute a normalized XXH3-64 fingerprint (`xxh3:<16-hex-chars>`) for each matched proc body (ignores comments, whitespace, and folded `--fold-macro` arguments; works with or without `--code`).
 - `--with-parents`: Implies `--code` and recursively expands `..()` parent/prior-override implementations.
 - `--no-macros`: Omit the `[macros]` footer in `--code` output.
 - `--keep-comments`: Keep source comments while still applying `--fold-macro`.
