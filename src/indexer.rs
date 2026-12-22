@@ -178,6 +178,7 @@ fn extract_refs_from_annotations(
     file_id: dm::FileId,
     known_macros: &HashMap<String, bool>,
     known_procs: Option<&HashSet<String>>,
+    known_vars: Option<&HashSet<String>>,
     file_lex_cache: &mut HashMap<String, LexedSource>,
     root: &Path,
     rel_path: Option<&str>,
@@ -192,6 +193,8 @@ fn extract_refs_from_annotations(
             out.push((symbol, kind, line));
         }
     };
+    let mut local_vars: HashSet<&str> = HashSet::new();
+    let mut unscoped_vars: Vec<(&str, i64)> = Vec::new();
 
     let query_end = if range.end > range.start {
         range.end
@@ -207,6 +210,9 @@ fn extract_refs_from_annotations(
         match ann {
             Annotation::ParentCall if known_procs.is_some() => {
                 has_parent_call = true;
+            }
+            Annotation::LocalVarScope(_, ident) if known_vars.is_some() => {
+                local_vars.insert(ident.as_str());
             }
             Annotation::TypePath(rel_path_ast) => {
                 if let Some(sym) = record_type_path_ann(rel_path_ast) {
@@ -235,7 +241,27 @@ fn extract_refs_from_annotations(
                     push_ref(ident.to_string(), "proc", line);
                 }
             }
+            Annotation::ScopedVar(_, ident) | Annotation::TypePathVar(_, ident) => {
+                if let Some(kv) = known_vars
+                    && kv.contains(ident.as_str())
+                {
+                    push_ref(ident.to_string(), "var", line);
+                }
+            }
+            Annotation::UnscopedVar(ident) => {
+                if let Some(kv) = known_vars
+                    && kv.contains(ident.as_str())
+                {
+                    unscoped_vars.push((ident.as_str(), line));
+                }
+            }
             _ => {}
+        }
+    }
+
+    for (ident, line) in unscoped_vars {
+        if !local_vars.contains(ident) {
+            push_ref(ident.to_owned(), "var", line);
         }
     }
 
@@ -392,10 +418,22 @@ pub fn build_index_with_context(
             }
         }
         let mut known_procs: HashSet<String> = HashSet::new();
+        let mut known_vars: HashSet<String> = HashSet::new();
         for ty in tree.iter_types() {
-            for (pname, tproc) in &ty.get().procs {
+            let t = ty.get();
+            for (pname, tproc) in &t.procs {
                 if tproc.value.iter().any(|pv| !pv.location.is_builtins()) {
                     known_procs.insert(pname.to_string());
+                }
+            }
+            for (vname, tvar) in &t.vars {
+                let non_builtin = !tvar.value.location.is_builtins()
+                    || tvar
+                        .declaration
+                        .as_ref()
+                        .is_some_and(|d| !d.location.is_builtins());
+                if non_builtin {
+                    known_vars.insert(vname.to_string());
                 }
             }
         }
@@ -582,6 +620,7 @@ pub fn build_index_with_context(
                                 tvar.value.location.file,
                                 &known_macros,
                                 None,
+                                None,
                                 &mut file_lex_cache,
                                 root,
                                 vrel.as_deref(),
@@ -642,6 +681,7 @@ pub fn build_index_with_context(
                             pval.location.file,
                             &known_macros,
                             Some(&known_procs),
+                            Some(&known_vars),
                             &mut file_lex_cache,
                             root,
                             Some(&rel),

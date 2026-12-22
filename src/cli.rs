@@ -80,9 +80,12 @@ pub enum Command {
         /// One or more type paths (/datum/...) or short type names (lidocaine)
         #[arg(required = true)]
         targets: Vec<String>,
-        /// Include inherited vars and procs from parent types
+        /// Include inherited vars and procs from parent types (skips /datum root by default)
         #[arg(long)]
         inherited: bool,
+        /// Include /datum root type members when --inherited is set
+        #[arg(long)]
+        include_root: bool,
         /// Omit vars section
         #[arg(long)]
         no_vars: bool,
@@ -93,10 +96,10 @@ pub enum Command {
 
     /// Inspect proc definitions/overrides and optionally slice source code
     Proc {
-        /// One or more proc names (acid_act) or qualified paths (/mob/.../proc/acid_act)
+        /// One or more proc names (acid_act) or qualified paths (/mob/.../proc/acid_act or /mob/.../acid_act)
         #[arg(required = true)]
         targets: Vec<String>,
-        /// Filter by owner type path substring
+        /// Filter by owner type (exact match when starting with '/', subtree when ending with '/*', otherwise substring)
         #[arg(long)]
         owner: Option<String>,
         /// Filter by file path substring
@@ -111,7 +114,13 @@ pub enum Command {
         /// Omit the referenced [macros] footer in --code output
         #[arg(long)]
         no_macros: bool,
-        /// Keep comments and unfolded macros in --code output
+        /// Keep comments in --code output (still folds --fold-macro)
+        #[arg(long)]
+        keep_comments: bool,
+        /// Disable --fold-macro folding in --code output (still strips comments unless --keep-comments)
+        #[arg(long)]
+        no_fold: bool,
+        /// Keep comments and disable --fold-macro folding (shorthand for --keep-comments --no-fold)
         #[arg(long)]
         raw: bool,
     },
@@ -123,13 +132,13 @@ pub enum Command {
         names: Vec<String>,
     },
 
-    /// Find references to a type path, proc, or macro/signal
+    /// Find references to a type path, proc, macro/signal, or member var
     Refs {
         /// Symbol name or type path
         symbol: String,
         /// Restrict reference kind
         #[arg(long, value_enum)]
-        kind: Option<SymbolKind>,
+        kind: Option<RefKind>,
         /// Filter by file path substring
         #[arg(long)]
         file: Option<String>,
@@ -143,6 +152,35 @@ pub enum Command {
         #[arg(long)]
         depth: Option<usize>,
     },
+
+    /// Run a read-only SQL query against the SQLite index (or inspect its schema)
+    Sql {
+        /// Read-only SQL query (SELECT / WITH / EXPLAIN)
+        #[arg(required_unless_present = "schema")]
+        query: Option<String>,
+        /// Print the SQLite table and index DDL schema
+        #[arg(long)]
+        schema: bool,
+    },
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+pub enum RefKind {
+    Type,
+    Proc,
+    Macro,
+    Var,
+}
+
+impl RefKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RefKind::Type => "type",
+            RefKind::Proc => "proc",
+            RefKind::Macro => "macro",
+            RefKind::Var => "var",
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]

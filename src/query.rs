@@ -3,13 +3,18 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{Result, anyhow};
-use rusqlite::{Connection, OptionalExtension, params, types::Value};
+use rusqlite::{
+    Connection, OptionalExtension, params,
+    types::{Value, ValueRef},
+};
 use serde::Serialize;
 
-use crate::cli::SymbolKind;
+use crate::cli::{RefKind, SymbolKind};
 use crate::db::{get_meta, git_head_commit, git_is_dirty, is_index_stale, normalize_rel_path};
 use crate::format::{TokenBudget, estimate_tokens};
-use crate::slicer::{extract_candidate_macro_idents, slice_proc_code};
+use crate::slicer::{
+    expand_unclosed_call_end_line, extract_candidate_macro_idents, slice_proc_code,
+};
 
 pub struct QueryOpts<'a> {
     pub root: &'a Path,
@@ -895,6 +900,7 @@ pub fn cmd_type(
     opts: &QueryOpts,
     targets: &[String],
     inherited: bool,
+    include_root: bool,
     no_vars: bool,
     no_procs: bool,
 ) -> Result<String> {
@@ -959,7 +965,15 @@ pub fn cmd_type(
             .collect::<rusqlite::Result<_>>()?;
 
         let scope_paths: Vec<String> = if inherited {
-            chain.clone()
+            if include_root || path == "/datum" {
+                chain.clone()
+            } else {
+                chain
+                    .iter()
+                    .filter(|p| p.as_str() != "/datum")
+                    .cloned()
+                    .collect()
+            }
         } else {
             vec![path.clone()]
         };
@@ -1064,8 +1078,15 @@ pub fn cmd_type(
     if !missing.is_empty() {
         budget.push_header(&format!("type not found: {}\n", missing.join(", ")));
     }
-    for rep in reports {
+    for (report_idx, rep) in reports.into_iter().enumerate() {
+        let def_file = rep
+            .defined_at
+            .as_deref()
+            .and_then(|d| d.rsplit_once(':').map(|(f, _)| f));
         let mut block = String::new();
+        if report_idx > 0 {
+            block.push('\n');
+        }
         block.push_str(&format!("type {}\n", rep.path));
         if rep.ancestors.len() > 1 {
             block.push_str(&format!("  chain: {}\n", rep.ancestors.join(" -> ")));
@@ -1079,7 +1100,7 @@ pub fn cmd_type(
         if !budget.try_push_item(&block) {
             break;
         }
-        for v in rep.vars {
+        for (var_idx, v) in rep.vars.into_iter().enumerate() {
             let val_str = match (&v.const_value, &v.raw_expr) {
                 (Some(c), Some(raw)) if c != raw => format!("{c}  (expr: {raw})"),
                 (Some(c), _) => c.clone(),
@@ -1087,6 +1108,7 @@ pub fn cmd_type(
                 (None, None) => "null".to_owned(),
             };
             let loc = match (&v.file, v.line) {
+                (Some(f), Some(l)) if def_file == Some(f.as_str()) => format!(":{l}"),
                 (Some(f), Some(l)) => format!("{f}:{l}"),
                 _ => String::new(),
             };
@@ -1095,26 +1117,36 @@ pub fn cmd_type(
             } else {
                 String::new()
             };
-            let line = format!("  var {} = {}  [{}{}]\n", v.name, val_str, loc, owner_note);
+            let prefix = if var_idx == 0 { "  vars:\n" } else { "" };
+            let line = format!(
+                "{prefix}    var {} = {}  [{}{}]\n",
+                v.name, val_str, loc, owner_note
+            );
             if !budget.try_push_item(&line) {
                 return Ok(budget.finish("use --no-vars or --no-procs or increase --max-tokens"));
             }
         }
-        for p in rep.procs {
+        for (proc_idx, p) in rep.procs.into_iter().enumerate() {
             let kind = if p.is_verb { "verb" } else { "proc" };
             let ov = if p.override_count > 1 {
                 format!(", {} defs", p.override_count)
             } else {
                 String::new()
             };
+            let loc = if def_file == Some(p.file.as_str()) {
+                format!(":{}-{}", p.line_start, p.line_end)
+            } else {
+                format!("{}:{}-{}", p.file, p.line_start, p.line_end)
+            };
             let owner_note = if inherited && p.owner != rep.path {
                 format!(" via {}", p.owner)
             } else {
                 String::new()
             };
+            let prefix = if proc_idx == 0 { "  procs:\n" } else { "" };
             let line = format!(
-                "  {kind} {}({})  [{}:{}-{}{}{}]\n",
-                p.name, p.params, p.file, p.line_start, p.line_end, ov, owner_note
+                "{prefix}    {kind} {}({})  [{}{}{}]\n",
+                p.name, p.params, loc, ov, owner_note
             );
             if !budget.try_push_item(&line) {
                 return Ok(budget.finish("use --no-vars or --no-procs or increase --max-tokens"));
@@ -1163,6 +1195,57 @@ struct ProcRow {
     has_parent_call: bool,
 }
 
+fn find_ancestor_proc(
+    conn: &Connection,
+    start_owner: &str,
+    proc_name: &str,
+) -> Result<Option<ProcRow>> {
+    let mut cur: Option<String> = conn
+        .query_row(
+            "SELECT parent_path FROM types WHERE path = ?1",
+            [start_owner],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    while let Some(anc) = cur {
+        let found: Option<ProcRow> = conn
+            .query_row(
+                "SELECT p.owner_path, p.name, p.is_verb, p.params, f.rel_path, p.line_start, p.line_end, p.override_index, p.has_parent_call
+                 FROM procs p JOIN files f ON p.file_id = f.id
+                 WHERE p.owner_path = ?1 AND p.name = ?2
+                 ORDER BY p.override_index DESC LIMIT 1",
+                params![anc, proc_name],
+                |r| {
+                    Ok(ProcRow {
+                        owner: r.get(0)?,
+                        name: r.get(1)?,
+                        is_verb: r.get::<_, i64>(2)? != 0,
+                        params: r.get(3)?,
+                        file: r.get(4)?,
+                        line_start: r.get(5)?,
+                        line_end: r.get(6)?,
+                        override_index: r.get(7)?,
+                        has_parent_call: r.get::<_, i64>(8)? != 0,
+                    })
+                },
+            )
+            .optional()?;
+        if found.is_some() {
+            return Ok(found);
+        }
+        cur = conn
+            .query_row(
+                "SELECT parent_path FROM types WHERE path = ?1",
+                [&anc],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+    }
+    Ok(None)
+}
+
 fn find_immediate_parent_proc(conn: &Connection, pr: &ProcRow) -> Result<Option<ProcRow>> {
     // 1. Same owner earlier override (lower override_index).
     let same_owner: Option<ProcRow> = conn
@@ -1192,50 +1275,7 @@ fn find_immediate_parent_proc(conn: &Connection, pr: &ProcRow) -> Result<Option<
     }
 
     // 2. Walk ancestor types.
-    let mut cur: Option<String> = conn
-        .query_row(
-            "SELECT parent_path FROM types WHERE path = ?1",
-            [&pr.owner],
-            |r| r.get(0),
-        )
-        .optional()?
-        .flatten();
-    while let Some(anc) = cur {
-        let found: Option<ProcRow> = conn
-            .query_row(
-                "SELECT p.owner_path, p.name, p.is_verb, p.params, f.rel_path, p.line_start, p.line_end, p.override_index, p.has_parent_call
-                 FROM procs p JOIN files f ON p.file_id = f.id
-                 WHERE p.owner_path = ?1 AND p.name = ?2
-                 ORDER BY p.override_index DESC LIMIT 1",
-                params![anc, pr.name],
-                |r| {
-                    Ok(ProcRow {
-                        owner: r.get(0)?,
-                        name: r.get(1)?,
-                        is_verb: r.get::<_, i64>(2)? != 0,
-                        params: r.get(3)?,
-                        file: r.get(4)?,
-                        line_start: r.get(5)?,
-                        line_end: r.get(6)?,
-                        override_index: r.get(7)?,
-                        has_parent_call: r.get::<_, i64>(8)? != 0,
-                    })
-                },
-            )
-            .optional()?;
-        if found.is_some() {
-            return Ok(found);
-        }
-        cur = conn
-            .query_row(
-                "SELECT parent_path FROM types WHERE path = ?1",
-                [&anc],
-                |r| r.get(0),
-            )
-            .optional()?
-            .flatten();
-    }
-    Ok(None)
+    find_ancestor_proc(conn, &pr.owner, &pr.name)
 }
 
 fn fetch_macros_on_demand(
@@ -1315,7 +1355,8 @@ pub fn cmd_proc(
     code: bool,
     with_parents: bool,
     no_macros: bool,
-    raw: bool,
+    keep_comments: bool,
+    no_fold: bool,
 ) -> Result<String> {
     let (out, _stats) = cmd_proc_inner(
         conn,
@@ -1326,9 +1367,55 @@ pub fn cmd_proc(
         code,
         with_parents,
         no_macros,
-        raw,
+        keep_comments,
+        no_fold,
     )?;
     Ok(out)
+}
+
+enum OwnerFilter {
+    Exact(String),
+    Subtree(String),
+    Substring(String),
+}
+
+impl OwnerFilter {
+    fn parse(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if let Some(prefix) = trimmed.strip_suffix("/*")
+            && prefix.starts_with('/')
+        {
+            return Self::Subtree(prefix.trim_end_matches('/').to_owned());
+        }
+        if trimmed.starts_with('/') {
+            return Self::Exact(trimmed.trim_end_matches('/').to_owned());
+        }
+        Self::Substring(trimmed.to_lowercase())
+    }
+
+    fn matches(&self, owner: &str) -> bool {
+        match self {
+            Self::Exact(exact) => owner == exact,
+            Self::Subtree(prefix) => {
+                owner == prefix
+                    || (owner.starts_with(prefix.as_str())
+                        && owner.as_bytes().get(prefix.len()) == Some(&b'/'))
+            }
+            Self::Substring(sub) => owner.to_lowercase().contains(sub),
+        }
+    }
+
+    fn exact_path(&self) -> Option<&str> {
+        match self {
+            Self::Exact(exact) => Some(exact.as_str()),
+            _ => None,
+        }
+    }
+}
+
+struct InheritedProcHint {
+    requested_owner: String,
+    resolved: ProcRow,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1341,20 +1428,28 @@ fn cmd_proc_inner(
     code: bool,
     with_parents: bool,
     no_macros: bool,
-    raw: bool,
+    keep_comments: bool,
+    no_fold: bool,
 ) -> Result<(String, ProcExecStats)> {
     let mut stats = ProcExecStats::default();
-    let owner_sub = owner_filter.map(|s| s.to_lowercase());
+    let owner_matcher = owner_filter.map(OwnerFilter::parse);
     let file_sub = file_filter.map(normalize_rel_path);
 
     let mut rows: Vec<ProcRow> = Vec::new();
     let mut seen: HashSet<(String, String, String, i64)> = HashSet::new();
+    let mut inherited_hints: Vec<InheritedProcHint> = Vec::new();
+    let mut seen_hints: HashSet<(String, String)> = HashSet::new();
 
     for target in targets {
         let trimmed = target.trim();
         let (explicit_owner, proc_name) = if let Some((o, n)) = trimmed.rsplit_once("/proc/") {
             (Some(o.to_owned()), n.to_owned())
         } else if let Some((o, n)) = trimmed.rsplit_once("/verb/") {
+            (Some(o.to_owned()), n.to_owned())
+        } else if trimmed.starts_with('/')
+            && let Some((o, n)) = trimmed.rsplit_once('/')
+            && !n.is_empty()
+        {
             (Some(o.to_owned()), n.to_owned())
         } else {
             (None, trimmed.to_owned())
@@ -1379,6 +1474,7 @@ fn cmd_proc_inner(
                 has_parent_call: r.get::<_, i64>(8)? != 0,
             })
         })?;
+        let mut matched_target = false;
         for item in iter {
             let pr = item?;
             if let Some(ref eo) = explicit_owner
@@ -1386,8 +1482,8 @@ fn cmd_proc_inner(
             {
                 continue;
             }
-            if let Some(ref os) = owner_sub
-                && !pr.owner.to_lowercase().contains(os)
+            if let Some(ref om) = owner_matcher
+                && !om.matches(&pr.owner)
             {
                 continue;
             }
@@ -1396,6 +1492,7 @@ fn cmd_proc_inner(
             {
                 continue;
             }
+            matched_target = true;
             if seen.insert((
                 pr.owner.clone(),
                 pr.name.clone(),
@@ -1403,6 +1500,22 @@ fn cmd_proc_inner(
                 pr.line_start,
             )) {
                 rows.push(pr);
+            }
+        }
+        if !matched_target {
+            let exact_owner = explicit_owner
+                .as_deref()
+                .or_else(|| owner_matcher.as_ref().and_then(OwnerFilter::exact_path));
+            if let Some(eo) = exact_owner
+                && !eo.is_empty()
+                && seen_hints.insert((eo.to_owned(), proc_name.clone()))
+                && let Some(anc) = find_ancestor_proc(conn, eo, &proc_name)?
+                && file_sub.as_ref().is_none_or(|fs| anc.file.contains(fs))
+            {
+                inherited_hints.push(InheritedProcHint {
+                    requested_owner: eo.to_owned(),
+                    resolved: anc,
+                });
             }
         }
     }
@@ -1416,6 +1529,23 @@ fn cmd_proc_inner(
                 opts.max_tokens,
             )?;
             return Ok((out, stats));
+        }
+        if !inherited_hints.is_empty() {
+            let mut msg = String::new();
+            for h in &inherited_hints {
+                let kind = if h.resolved.is_verb { "verb" } else { "proc" };
+                msg.push_str(&format!(
+                    "inherited: {}/{kind}/{} -> {}/{kind}/{} [{}:{}-{}]\n",
+                    h.requested_owner,
+                    h.resolved.name,
+                    display_owner(&h.resolved.owner),
+                    h.resolved.name,
+                    h.resolved.file,
+                    h.resolved.line_start,
+                    h.resolved.line_end
+                ));
+            }
+            return Ok((msg, stats));
         }
         return Ok((
             format!("no procs found for {}\n", targets.join(", ")),
@@ -1472,7 +1602,8 @@ fn cmd_proc_inner(
                 pr,
                 want_code,
                 no_macros,
-                raw,
+                keep_comments,
+                no_fold,
                 &mut macro_cache,
                 &mut file_cache,
                 &mut stats,
@@ -1502,6 +1633,19 @@ fn cmd_proc_inner(
 
     let mut budget = TokenBudget::new(opts.max_tokens);
     budget.set_total(total_rows);
+    for h in &inherited_hints {
+        let kind = if h.resolved.is_verb { "verb" } else { "proc" };
+        budget.push_header(&format!(
+            "inherited: {}/{kind}/{} -> {}/{kind}/{} [{}:{}-{}]\n",
+            h.requested_owner,
+            h.resolved.name,
+            display_owner(&h.resolved.owner),
+            h.resolved.name,
+            h.resolved.file,
+            h.resolved.line_start,
+            h.resolved.line_end
+        ));
+    }
     for pr in rows {
         let item = build_proc_output_item(
             conn,
@@ -1509,7 +1653,8 @@ fn cmd_proc_inner(
             pr,
             want_code,
             no_macros,
-            raw,
+            keep_comments,
+            no_fold,
             &mut macro_cache,
             &mut file_cache,
             &mut stats,
@@ -1520,8 +1665,9 @@ fn cmd_proc_inner(
         } else {
             String::new()
         };
+        let header_prefix = if item.code.is_some() { "=== " } else { "" };
         let mut block = format!(
-            "{}/{kind}/{}({})  [{}:{}-{}]{}\n",
+            "{header_prefix}{}/{kind}/{}({})  [{}:{}-{}]{}\n",
             display_owner(&item.owner),
             item.name,
             item.params,
@@ -1534,6 +1680,7 @@ fn cmd_proc_inner(
             block.push_str(&format!("  ..() -> {pdef}\n"));
         }
         if let Some(code_str) = &item.code {
+            block.push('\n');
             block.push_str(code_str);
             if !code_str.ends_with('\n') {
                 block.push('\n');
@@ -1573,7 +1720,8 @@ fn build_proc_output_item(
     pr: ProcRow,
     want_code: bool,
     no_macros: bool,
-    raw: bool,
+    keep_comments: bool,
+    no_fold: bool,
     macro_cache: &mut HashMap<String, Option<MacroSummary>>,
     file_cache: &mut HashMap<String, Vec<String>>,
     stats: &mut ProcExecStats,
@@ -1593,6 +1741,7 @@ fn build_proc_output_item(
         None
     };
 
+    let mut effective_line_end = pr.line_end;
     let (sliced, macros_used) = if want_code {
         if !file_cache.contains_key(&pr.file)
             && let Ok(lines) = read_source_lines(opts.root, &pr.file)
@@ -1601,11 +1750,15 @@ fn build_proc_output_item(
         }
         if let Some(lines) = file_cache.get(&pr.file) {
             stats.procs_sliced += 1;
+            let expanded_end =
+                expand_unclosed_call_end_line(lines, pr.line_start as usize, pr.line_end as usize);
+            effective_line_end = expanded_end as i64;
             let code_str = slice_proc_code(
                 lines,
                 pr.line_start as usize,
-                pr.line_end as usize,
-                raw,
+                expanded_end,
+                keep_comments,
+                no_fold,
                 opts.fold_macros,
             );
             let used = if !no_macros {
@@ -1631,7 +1784,7 @@ fn build_proc_output_item(
         params: pr.params,
         file: pr.file,
         line_start: pr.line_start,
-        line_end: pr.line_end,
+        line_end: effective_line_end,
         override_index: pr.override_index,
         has_parent_call: pr.has_parent_call,
         parent_def,
@@ -1705,11 +1858,11 @@ pub fn cmd_refs(
     conn: &Connection,
     opts: &QueryOpts,
     symbol: &str,
-    kind: Option<SymbolKind>,
+    kind: Option<RefKind>,
     file_filter: Option<&str>,
 ) -> Result<String> {
     let sym = symbol.trim();
-    let kind_str = kind.map(SymbolKind::as_str);
+    let kind_str = kind.map(RefKind::as_str);
     let file_like = file_filter.map(|f| format!("%{}%", escape_like(&normalize_rel_path(f))));
 
     #[derive(Serialize)]
@@ -1893,6 +2046,133 @@ pub fn cmd_children(
     Ok(budget.finish("narrow with --depth <N> or increase --max-tokens"))
 }
 
+fn format_tsv_cell(val: ValueRef<'_>) -> String {
+    match val {
+        ValueRef::Null => "null".to_owned(),
+        ValueRef::Integer(i) => i.to_string(),
+        ValueRef::Real(f) => f.to_string(),
+        ValueRef::Text(b) => {
+            let s = String::from_utf8_lossy(b);
+            s.replace('\t', "\\t")
+                .replace('\r', "\\r")
+                .replace('\n', "\\n")
+        }
+        ValueRef::Blob(b) => format!("<blob:{}B>", b.len()),
+    }
+}
+
+fn value_ref_to_json(val: ValueRef<'_>) -> serde_json::Value {
+    match val {
+        ValueRef::Null => serde_json::Value::Null,
+        ValueRef::Integer(i) => serde_json::Value::from(i),
+        ValueRef::Real(f) => serde_json::Number::from_f64(f)
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null),
+        ValueRef::Text(b) => serde_json::Value::String(String::from_utf8_lossy(b).into_owned()),
+        ValueRef::Blob(b) => serde_json::Value::String(format!("<blob:{}B>", b.len())),
+    }
+}
+
+pub fn cmd_sql(
+    conn: &Connection,
+    opts: &QueryOpts,
+    query: Option<&str>,
+    schema: bool,
+) -> Result<String> {
+    if schema {
+        #[derive(Serialize)]
+        struct SchemaItem {
+            kind: String,
+            name: String,
+            sql: String,
+        }
+        let mut stmt = conn.prepare(
+            "SELECT type, name, sql
+             FROM sqlite_master
+             WHERE sql IS NOT NULL
+               AND name NOT LIKE 'sqlite_%'
+               AND name NOT LIKE 'symbols_fts_%'
+             ORDER BY CASE type WHEN 'table' THEN 0 ELSE 1 END, name",
+        )?;
+        let items: Vec<SchemaItem> = stmt
+            .query_map([], |r| {
+                Ok(SchemaItem {
+                    kind: r.get(0)?,
+                    name: r.get(1)?,
+                    sql: r.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        if opts.json {
+            return pack_json_items(items, opts.max_tokens);
+        }
+        let mut budget = TokenBudget::new(opts.max_tokens);
+        budget.set_total(items.len());
+        for item in items {
+            let block = format!("{};\n", item.sql.trim());
+            if !budget.try_push_item(&block) {
+                break;
+            }
+        }
+        return Ok(budget.finish("increase --max-tokens to view full schema"));
+    }
+
+    let raw_sql = query.unwrap_or("").trim();
+    if raw_sql.is_empty() {
+        return Err(anyhow!("SQL query must not be empty (or pass --schema)"));
+    }
+
+    let mut stmt = conn.prepare(raw_sql)?;
+    if !stmt.readonly() {
+        return Err(anyhow!("only read-only SQL queries are allowed"));
+    }
+    let col_names: Vec<String> = stmt
+        .column_names()
+        .into_iter()
+        .map(ToOwned::to_owned)
+        .collect();
+    let col_count = col_names.len();
+
+    if opts.json {
+        let mut rows_json: Vec<serde_json::Map<String, serde_json::Value>> = Vec::new();
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let mut obj = serde_json::Map::with_capacity(col_count);
+            for (idx, name) in col_names.iter().enumerate() {
+                obj.insert(name.clone(), value_ref_to_json(row.get_ref(idx)?));
+            }
+            rows_json.push(obj);
+        }
+        return pack_json_items(rows_json, opts.max_tokens);
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let mut cells = Vec::with_capacity(col_count);
+        for idx in 0..col_count {
+            cells.push(format_tsv_cell(row.get_ref(idx)?));
+        }
+        let mut line = cells.join("\t");
+        line.push('\n');
+        lines.push(line);
+    }
+
+    if lines.is_empty() {
+        return Ok("0 rows\n".to_owned());
+    }
+
+    let mut budget = TokenBudget::new(opts.max_tokens);
+    budget.set_total(lines.len());
+    budget.push_header(&format!("{}\n", col_names.join("\t")));
+    for line in lines {
+        if !budget.try_push_item(&line) {
+            break;
+        }
+    }
+    Ok(budget.finish("narrow with LIMIT / WHERE or increase --max-tokens"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2008,7 +2288,16 @@ mod tests {
         assert!(file_out.contains("macro REM = 2.5"));
         assert!(file_out.contains("/datum/reagent/medicine/heal/proc/on_mob_life"));
 
-        let type_out = cmd_type(&conn, &opts, &["heal".to_owned()], true, false, false).unwrap();
+        let type_out = cmd_type(
+            &conn,
+            &opts,
+            &["heal".to_owned()],
+            true,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
         assert!(type_out.contains("modular/override.dm"));
         assert!(type_out.contains("overdose_threshold = 45"));
         assert!(type_out.contains("metabolization_rate = 1.25"));
@@ -2023,6 +2312,7 @@ mod tests {
             true,
             false,
             false,
+            false,
         )
         .unwrap();
         assert!(proc_out.contains("override #1"));
@@ -2035,16 +2325,10 @@ mod tests {
         let macro_out = cmd_macro(&conn, &opts, &["REM".to_owned()]).unwrap();
         assert!(macro_out.contains("REM = 2.5"));
 
-        let macro_refs = cmd_refs(&conn, &opts, "REM", Some(SymbolKind::Macro), None).unwrap();
+        let macro_refs = cmd_refs(&conn, &opts, "REM", Some(RefKind::Macro), None).unwrap();
         assert!(macro_refs.contains("code/base.dm"));
-        let type_refs = cmd_refs(
-            &conn,
-            &opts,
-            "/datum/helper/sub",
-            Some(SymbolKind::Type),
-            None,
-        )
-        .unwrap();
+        let type_refs =
+            cmd_refs(&conn, &opts, "/datum/helper/sub", Some(RefKind::Type), None).unwrap();
         assert!(type_refs.contains("code/base.dm"));
 
         let children_out = cmd_children(&conn, &opts, "/datum/reagent", None).unwrap();
@@ -2069,6 +2353,7 @@ mod tests {
             &conn,
             &json_opts,
             &["/datum/reagent/medicine/heal".to_owned()],
+            false,
             false,
             false,
             false,
@@ -2110,6 +2395,7 @@ mod tests {
             false,
             false,
             false,
+            false,
         )
         .unwrap();
         assert!(own_only.contains("med_strength"));
@@ -2124,6 +2410,7 @@ mod tests {
             true,
             false,
             false,
+            false,
         )
         .unwrap();
         assert!(inherited.contains("base_rate"));
@@ -2134,6 +2421,7 @@ mod tests {
             &opts,
             &["/datum/reagent/medicine".to_owned()],
             true,
+            false,
             true,
             false,
         )
@@ -2147,6 +2435,7 @@ mod tests {
             &opts,
             &["/datum/reagent/medicine".to_owned()],
             true,
+            false,
             false,
             true,
         )
@@ -2186,6 +2475,7 @@ mod tests {
             &["/datum/vtest".to_owned()],
             false,
             false,
+            false,
             true,
         )
         .unwrap();
@@ -2199,6 +2489,7 @@ mod tests {
                 &conn,
                 &jopts,
                 &["/datum/ov_only".to_owned()],
+                false,
                 false,
                 false,
                 true,
@@ -2262,6 +2553,7 @@ mod tests {
             true,
             false,
             false,
+            false,
         )
         .unwrap();
         let i_r3 = proc_out.find("return 3").expect("return 3 missing");
@@ -2286,6 +2578,7 @@ mod tests {
             None,
             true,
             true,
+            false,
             false,
             false,
         )
@@ -2334,6 +2627,7 @@ mod tests {
             false,
             false,
             false,
+            false,
         )
         .unwrap();
         assert!(!normal.contains("inline explanation"));
@@ -2352,10 +2646,47 @@ mod tests {
             false,
             true,
             false,
+            false,
         )
         .unwrap();
         assert!(!no_macros.contains("[macros]"));
 
+        // --keep-comments preserves comments while still folding LANG().
+        let keep_comments = cmd_proc(
+            &conn,
+            &opts,
+            &["/datum/sample/run".to_owned()],
+            None,
+            None,
+            true,
+            false,
+            false,
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(keep_comments.contains("inline explanation"));
+        assert!(keep_comments.contains("LANG(\"Applied\")"));
+        assert!(!keep_comments.contains("datum.9999"));
+
+        // --no-fold unfolds LANG() while still stripping comments.
+        let no_fold = cmd_proc(
+            &conn,
+            &opts,
+            &["/datum/sample/run".to_owned()],
+            None,
+            None,
+            true,
+            false,
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(!no_fold.contains("inline explanation"));
+        assert!(no_fold.contains("LANG(\"datum.9999\", \"Applied\")"));
+
+        // --raw keeps both comments and unfolded macros.
         let raw = cmd_proc(
             &conn,
             &opts,
@@ -2365,6 +2696,7 @@ mod tests {
             true,
             false,
             false,
+            true,
             true,
         )
         .unwrap();
@@ -2398,6 +2730,7 @@ mod tests {
             None,
             None,
             true,
+            false,
             false,
             false,
             false,
@@ -2573,7 +2906,7 @@ mod tests {
             fold_macros: &[],
         };
 
-        let ty = cmd_type(&conn, &opts, &["a_b".to_owned()], false, true, true).unwrap();
+        let ty = cmd_type(&conn, &opts, &["a_b".to_owned()], false, false, true, true).unwrap();
         let ty_json: serde_json::Value = serde_json::from_str(&ty).unwrap();
         let ty_paths: Vec<&str> = ty_json["items"]
             .as_array()
@@ -2621,7 +2954,16 @@ mod tests {
             max_tokens: 2000,
             fold_macros: &[],
         };
-        let ty_amb = cmd_type(&conn, &opts, &["/sub/item".to_owned()], false, true, true).unwrap();
+        let ty_amb = cmd_type(
+            &conn,
+            &opts,
+            &["/sub/item".to_owned()],
+            false,
+            false,
+            true,
+            true,
+        )
+        .unwrap();
         assert!(
             ty_amb.contains("/datum/sub/item") && ty_amb.contains("/obj/sub/item"),
             "expected ambiguity:\n{ty_amb}"
@@ -2664,12 +3006,12 @@ mod tests {
         };
 
         for (sym, kind) in [
-            ("span_warning", SymbolKind::Macro),
-            ("custom_weight", SymbolKind::Macro),
-            ("VAR_ONLY_MACRO", SymbolKind::Macro),
-            ("/datum/item/alpha", SymbolKind::Type),
-            ("/datum/item/beta", SymbolKind::Type),
-            ("/datum/item/gamma", SymbolKind::Type),
+            ("span_warning", RefKind::Macro),
+            ("custom_weight", RefKind::Macro),
+            ("VAR_ONLY_MACRO", RefKind::Macro),
+            ("/datum/item/alpha", RefKind::Type),
+            ("/datum/item/beta", RefKind::Type),
+            ("/datum/item/gamma", RefKind::Type),
         ] {
             let r = cmd_refs(&conn, &opts, sym, Some(kind), None).unwrap();
             assert!(
@@ -2685,6 +3027,7 @@ mod tests {
             Some("box"),
             None,
             true,
+            false,
             false,
             false,
             false,
@@ -2773,6 +3116,7 @@ mod tests {
             &["/datum/many_vars".to_owned()],
             false,
             false,
+            false,
             true,
         )
         .unwrap();
@@ -2813,6 +3157,7 @@ mod tests {
                 &jopts,
                 &["/datum/unique_ok".to_owned()],
                 false,
+                false,
                 true,
                 true,
             )
@@ -2823,6 +3168,7 @@ mod tests {
                 &["p1".to_owned()],
                 None,
                 None,
+                false,
                 false,
                 false,
                 false,
@@ -2845,7 +3191,16 @@ mod tests {
             (
                 "type",
                 "/no/such",
-                cmd_type(&conn, &jopts, &["/no/such".to_owned()], false, true, true).unwrap(),
+                cmd_type(
+                    &conn,
+                    &jopts,
+                    &["/no/such".to_owned()],
+                    false,
+                    false,
+                    true,
+                    true,
+                )
+                .unwrap(),
             ),
             (
                 "file",
@@ -2866,6 +3221,7 @@ mod tests {
                     &["no_such".to_owned()],
                     None,
                     None,
+                    false,
                     false,
                     false,
                     false,
@@ -2891,7 +3247,8 @@ mod tests {
             assert_eq!(v["missing"], serde_json::json!([target]), "{name} missing");
         }
 
-        let ty_amb = cmd_type(&conn, &jopts, &["dup".to_owned()], false, true, true).unwrap();
+        let ty_amb =
+            cmd_type(&conn, &jopts, &["dup".to_owned()], false, false, true, true).unwrap();
         let ta: serde_json::Value = serde_json::from_str(&ty_amb).unwrap();
         assert!(!ta["ambiguous"].as_array().unwrap_or(&vec![]).is_empty());
 
@@ -2899,6 +3256,7 @@ mod tests {
             &conn,
             &jopts,
             &["unique_ok".to_owned(), "dup".to_owned()],
+            false,
             false,
             true,
             true,
@@ -2964,5 +3322,405 @@ mod tests {
                 sj[key]
             );
         }
+    }
+
+    #[test]
+    fn type_inherited_skips_datum_root_by_default_and_formats_compact_sections() {
+        let (dir, _db, conn) = build_fixture(
+            "type_root_and_format",
+            &[
+                (
+                    "code/datum.dm",
+                    indoc! {r#"
+                        /datum
+                            var/_internal_id = 0
+                        /datum/proc/root_helper()
+                            return 0
+                    "#},
+                ),
+                (
+                    "code/reagents.dm",
+                    indoc! {r#"
+                        /datum/reagent
+                            var/rate = 1
+                        /datum/reagent/proc/tick()
+                            return rate
+                        /datum/reagent/med
+                            var/power = 5
+                        /datum/reagent/med/proc/heal()
+                            return power
+                    "#},
+                ),
+                (
+                    "modular/med_ov.dm",
+                    indoc! {r#"
+                        /datum/reagent/med
+                            power = 8
+                    "#},
+                ),
+            ],
+        );
+        let opts = QueryOpts {
+            root: dir.path(),
+            json: false,
+            max_tokens: 4000,
+            fold_macros: &[],
+        };
+
+        // Default --inherited skips /datum root boilerplate while keeping /datum/reagent.
+        let inh = cmd_type(
+            &conn,
+            &opts,
+            &["/datum/reagent/med".to_owned()],
+            true,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(inh.contains("chain: /datum -> /datum/reagent -> /datum/reagent/med"));
+        assert!(inh.contains("rate = 1"), "expected parent var:\n{inh}");
+        assert!(inh.contains("tick()"), "expected parent proc:\n{inh}");
+        assert!(
+            !inh.contains("_internal_id"),
+            "must skip /datum var:\n{inh}"
+        );
+        assert!(
+            !inh.contains("root_helper"),
+            "must skip /datum proc:\n{inh}"
+        );
+        // Section headers and same-file shorthand vs override full path.
+        assert!(inh.contains("  vars:\n"), "missing vars section:\n{inh}");
+        assert!(inh.contains("  procs:\n"), "missing procs section:\n{inh}");
+        assert!(
+            inh.contains("[:2 via /datum/reagent]") || inh.contains("[:3 via /datum/reagent]"),
+            "expected same-file shorthand for parent in same file:\n{inh}"
+        );
+        assert!(
+            inh.contains("[modular/med_ov.dm:2]"),
+            "expected full path for override file:\n{inh}"
+        );
+
+        // --include-root brings back /datum members.
+        let with_root = cmd_type(
+            &conn,
+            &opts,
+            &["/datum/reagent/med".to_owned()],
+            true,
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(with_root.contains("_internal_id"));
+        assert!(with_root.contains("root_helper"));
+
+        // Direct query on /datum --inherited still includes /datum itself.
+        let datum_direct = cmd_type(
+            &conn,
+            &opts,
+            &["/datum".to_owned()],
+            true,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(datum_direct.contains("_internal_id"));
+
+        // Multiple types are separated by a blank line.
+        let multi = cmd_type(
+            &conn,
+            &opts,
+            &["/datum/reagent".to_owned(), "/datum/reagent/med".to_owned()],
+            false,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(
+            multi.contains("\n\ntype /datum/reagent/med\n"),
+            "expected blank line between types:\n{multi}"
+        );
+    }
+
+    #[test]
+    fn proc_owner_exact_subtree_substring_and_inherited_hints() {
+        let (dir, _db, conn) = build_fixture(
+            "proc_owner_and_inherited",
+            &[(
+                "code/reagents.dm",
+                indoc! {r#"
+                    /datum/reagent/proc/on_mob_life()
+                        return 1
+                    /datum/reagent/medicine/on_mob_life()
+                        return 2
+                    /datum/reagent/inverse/on_mob_life()
+                        return 3
+                    /datum/reagent/inverse/sal_acid
+                    /datum/reagent/inverse/sal_acid/proc/on_hydro()
+                        return 4
+                "#},
+            )],
+        );
+        let opts = QueryOpts {
+            root: dir.path(),
+            json: false,
+            max_tokens: 4000,
+            fold_macros: &[],
+        };
+
+        // Leading '/' matches exact owner only.
+        let exact = cmd_proc(
+            &conn,
+            &opts,
+            &["on_mob_life".to_owned()],
+            Some("/datum/reagent"),
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(exact.contains("/datum/reagent/proc/on_mob_life"));
+        assert!(
+            !exact.contains("/datum/reagent/medicine"),
+            "exact --owner must not match subtypes:\n{exact}"
+        );
+
+        // Trailing '/*' matches subtree.
+        let subtree = cmd_proc(
+            &conn,
+            &opts,
+            &["on_mob_life".to_owned()],
+            Some("/datum/reagent/*"),
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(subtree.contains("/datum/reagent/proc/on_mob_life"));
+        assert!(subtree.contains("/datum/reagent/medicine/proc/on_mob_life"));
+        assert!(subtree.contains("/datum/reagent/inverse/proc/on_mob_life"));
+
+        // Non-leading '/' stays substring match.
+        let sub = cmd_proc(
+            &conn,
+            &opts,
+            &["on_mob_life".to_owned()],
+            Some("reagent"),
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(sub.contains("/datum/reagent/medicine/proc/on_mob_life"));
+
+        // Exact owner without direct override emits inherited hint instead of silent omission.
+        let inh_only = cmd_proc(
+            &conn,
+            &opts,
+            &["on_mob_life".to_owned()],
+            Some("/datum/reagent/inverse/sal_acid"),
+            None,
+            true,
+            false,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(
+            inh_only.contains("inherited: /datum/reagent/inverse/sal_acid/proc/on_mob_life -> /datum/reagent/inverse/proc/on_mob_life"),
+            "expected inherited hint:\n{inh_only}"
+        );
+
+        // Mixed direct + inherited targets show both the inherited hint and the direct code block.
+        let mixed = cmd_proc(
+            &conn,
+            &opts,
+            &["on_mob_life".to_owned(), "on_hydro".to_owned()],
+            Some("/datum/reagent/inverse/sal_acid"),
+            None,
+            true,
+            false,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(mixed.contains("inherited: /datum/reagent/inverse/sal_acid/proc/on_mob_life"));
+        assert!(mixed.contains("=== /datum/reagent/inverse/sal_acid/proc/on_hydro()"));
+    }
+
+    #[test]
+    fn proc_code_expands_multiline_macro_proc_definitions() {
+        let (dir, _db, conn) = build_fixture(
+            "proc_multiline_macro",
+            &[(
+                "code/globals.dm",
+                indoc! {r#"
+                    #define GLOBAL_LIST_INIT(X, Val) /datum/global_vars/proc/Init##X() { return Val }
+                    GLOBAL_LIST_INIT(blacklist, list(
+                        /datum/a,
+                        /datum/b,
+                    ))
+                "#},
+            )],
+        );
+        let opts = QueryOpts {
+            root: dir.path(),
+            json: false,
+            max_tokens: 4000,
+            fold_macros: &[],
+        };
+        let out = cmd_proc(
+            &conn,
+            &opts,
+            &["Initblacklist".to_owned()],
+            None,
+            None,
+            true,
+            false,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(out.contains("/datum/a"), "expected expanded body:\n{out}");
+        assert!(out.contains("/datum/b"), "expected expanded body:\n{out}");
+        assert!(
+            out.contains("code/globals.dm:2-5"),
+            "expected expanded range:\n{out}"
+        );
+    }
+
+    #[test]
+    fn refs_tracks_member_var_usages_in_procs_and_skips_locals_and_decls() {
+        let (dir, _db, conn) = build_fixture(
+            "var_refs",
+            &[
+                (
+                    "code/reagents.dm",
+                    indoc! {r#"
+                        /datum/reagent
+                            var/overdose_threshold = 0
+                        /datum/reagent/proc/on_mob_add()
+                            overdose_threshold += 5
+                        /datum/reagent/sal_acid
+                            overdose_threshold = 25
+                    "#},
+                ),
+                (
+                    "code/holder.dm",
+                    indoc! {r#"
+                        /datum/holder/proc/tick(datum/reagent/R)
+                            var/overdose_threshold = 99
+                            if(R.overdose_threshold && /datum/reagent::overdose_threshold >= 0)
+                                return overdose_threshold
+                    "#},
+                ),
+            ],
+        );
+        let opts = QueryOpts {
+            root: dir.path(),
+            json: false,
+            max_tokens: 4000,
+            fold_macros: &[],
+        };
+        let out = cmd_refs(&conn, &opts, "overdose_threshold", Some(RefKind::Var), None).unwrap();
+        // Unscoped member var in on_mob_add (line 4), NOT type var decl/override (lines 2, 6).
+        assert!(
+            out.contains("code/reagents.dm (1) -> 4:/datum/reagent/on_mob_add"),
+            "expected only proc body usage in reagents.dm:\n{out}"
+        );
+        // Scoped R.overdose_threshold & static /datum/reagent::overdose_threshold (line 3),
+        // NOT local var `overdose_threshold` on line 4.
+        assert!(
+            out.contains("code/holder.dm (1) -> 3:/datum/holder/tick"),
+            "expected only member/static usage on line 3 in holder.dm:\n{out}"
+        );
+    }
+
+    #[test]
+    fn sql_supports_schema_readonly_queries_json_budget_and_blocks_writes() {
+        let (dir, _db, conn) = build_fixture(
+            "sql_escape_hatch",
+            &[(
+                "code/reagents.dm",
+                indoc! {r#"
+                    /datum/reagent/a
+                        var/ph = 2.1
+                        var/overdose_threshold = 0
+                    /datum/reagent/b
+                        var/ph = 7.0
+                        var/overdose_threshold = 30
+                "#},
+            )],
+        );
+        let opts = QueryOpts {
+            root: dir.path(),
+            json: false,
+            max_tokens: 2000,
+            fold_macros: &[],
+        };
+        let jopts = QueryOpts {
+            root: dir.path(),
+            json: true,
+            max_tokens: 2000,
+            fold_macros: &[],
+        };
+
+        let schema = cmd_sql(&conn, &opts, None, true).unwrap();
+        assert!(schema.contains("CREATE TABLE types"));
+        assert!(schema.contains("CREATE TABLE type_vars"));
+        assert!(schema.contains("CREATE TABLE refs"));
+        assert!(!schema.contains("symbols_fts_content"));
+
+        let txt = cmd_sql(
+            &conn,
+            &opts,
+            Some(
+                "SELECT type_path, const_value FROM type_vars WHERE name = 'ph' ORDER BY type_path",
+            ),
+            false,
+        )
+        .unwrap();
+        assert!(txt.starts_with("type_path\tconst_value\n"), "got:\n{txt}");
+        assert!(txt.contains("/datum/reagent/a\t2.1\n"));
+        assert!(txt.contains("/datum/reagent/b\t7\n") || txt.contains("/datum/reagent/b\t7.0\n"));
+
+        let js = cmd_sql(
+            &conn,
+            &jopts,
+            Some("SELECT type_path, CAST(const_value AS REAL) AS ph FROM type_vars WHERE name = 'ph' ORDER BY type_path"),
+            false,
+        )
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&js).expect("valid JSON");
+        assert_eq!(parsed["total"], 2);
+        assert_eq!(parsed["items"][0]["type_path"], "/datum/reagent/a");
+
+        // Write statement must be rejected.
+        assert!(cmd_sql(&conn, &opts, Some("DELETE FROM types"), false).is_err());
+
+        // Empty result returns clean marker.
+        let empty = cmd_sql(
+            &conn,
+            &opts,
+            Some("SELECT path FROM types WHERE path = '/none'"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(empty, "0 rows\n");
     }
 }

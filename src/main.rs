@@ -15,7 +15,7 @@ use crate::db::{default_db_path, git_head_commit, git_is_dirty, is_index_stale, 
 use crate::indexer::{build_index_with_context, prepare_context};
 use crate::query::{
     IndexStatusJson, QueryOpts, cmd_children, cmd_file, cmd_find, cmd_macro, cmd_proc, cmd_refs,
-    cmd_status, cmd_type,
+    cmd_sql, cmd_status, cmd_type,
 };
 
 fn run() -> Result<()> {
@@ -124,9 +124,18 @@ fn run() -> Result<()> {
         Command::Type {
             targets,
             inherited,
+            include_root,
             no_vars,
             no_procs,
-        } => cmd_type(&conn, &opts, targets, *inherited, *no_vars, *no_procs)?,
+        } => cmd_type(
+            &conn,
+            &opts,
+            targets,
+            *inherited,
+            *include_root,
+            *no_vars,
+            *no_procs,
+        )?,
         Command::Proc {
             targets,
             owner,
@@ -134,6 +143,8 @@ fn run() -> Result<()> {
             code,
             with_parents,
             no_macros,
+            keep_comments,
+            no_fold,
             raw,
         } => cmd_proc(
             &conn,
@@ -144,13 +155,15 @@ fn run() -> Result<()> {
             *code,
             *with_parents,
             *no_macros,
-            *raw,
+            *keep_comments || *raw,
+            *no_fold || *raw,
         )?,
         Command::Macro { names } => cmd_macro(&conn, &opts, names)?,
         Command::Refs { symbol, kind, file } => {
             cmd_refs(&conn, &opts, symbol, *kind, file.as_deref())?
         }
         Command::Children { type_path, depth } => cmd_children(&conn, &opts, type_path, *depth)?,
+        Command::Sql { query, schema } => cmd_sql(&conn, &opts, query.as_deref(), *schema)?,
     };
 
     print!("{output}");

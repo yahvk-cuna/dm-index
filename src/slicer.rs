@@ -391,11 +391,79 @@ fn fold_macro_calls_with_set(code: &str, targets: &HashSet<&str>) -> String {
     out
 }
 
+/// Expand a single-line slice range (`start_line == end_line`) when the starting line opens
+/// unclosed parentheses (e.g. a multi-line `GLOBAL_LIST_INIT(...)` macro invocation whose
+/// DreamMaker proc location only records the opening line).
+pub fn expand_unclosed_call_end_line<S: AsRef<str>>(
+    lines: &[S],
+    start_line_1based: usize,
+    end_line_1based: usize,
+) -> usize {
+    if lines.is_empty()
+        || start_line_1based == 0
+        || start_line_1based > lines.len()
+        || end_line_1based != start_line_1based
+    {
+        return end_line_1based;
+    }
+    let first_line = lines[start_line_1based - 1].as_ref();
+    if !first_line.contains('(') {
+        return end_line_1based;
+    }
+    let first_tokens = lex_tokens(first_line);
+    let mut depth = 0i32;
+    let mut saw_open = false;
+    for st in &first_tokens {
+        match st.token {
+            Token!['('] => {
+                depth += 1;
+                saw_open = true;
+            }
+            Token![')'] => {
+                depth = (depth - 1).max(0);
+            }
+            _ => {}
+        }
+    }
+    if !saw_open || depth <= 0 {
+        return end_line_1based;
+    }
+
+    const MAX_SCAN_LINES: usize = 500;
+    let start_idx = start_line_1based - 1;
+    let scan_end = (start_idx + MAX_SCAN_LINES).min(lines.len());
+    let chunk = lines[start_idx..scan_end]
+        .iter()
+        .map(AsRef::as_ref)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let tokens = lex_tokens(&chunk);
+    let mut depth = 0i32;
+    let mut opened = false;
+    for st in &tokens {
+        match st.token {
+            Token!['('] => {
+                depth += 1;
+                opened = true;
+            }
+            Token![')'] if opened => {
+                depth -= 1;
+                if depth == 0 {
+                    return start_line_1based + st.start_line - 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    end_line_1based
+}
+
 pub fn slice_proc_code<S: AsRef<str>>(
     lines: &[S],
     start_line_1based: usize,
     end_line_1based: usize,
-    raw: bool,
+    keep_comments: bool,
+    no_fold: bool,
     fold_macros: &[String],
 ) -> String {
     if lines.is_empty()
@@ -407,16 +475,18 @@ pub fn slice_proc_code<S: AsRef<str>>(
     }
     let s = start_line_1based - 1;
     let e = end_line_1based.min(lines.len());
-    let joined = lines[s..e]
+    let mut out = lines[s..e]
         .iter()
         .map(AsRef::as_ref)
         .collect::<Vec<_>>()
         .join("\n");
-    if raw {
-        return joined;
+    if !keep_comments {
+        out = strip_comments(&out);
     }
-    let no_comments = strip_comments(&joined);
-    fold_macro_calls(&no_comments, fold_macros)
+    if !no_fold {
+        out = fold_macro_calls(&out, fold_macros);
+    }
+    out
 }
 
 /// Return the 1-based line of the last non-whitespace token at or after `start_line_1based`.
@@ -697,6 +767,25 @@ mod tests {
     fn split_top_level_args_ignores_commas_in_multiline_strings() {
         let args = split_top_level_args("\"k\", {\"a \" b } , c\"}");
         assert_eq!(args, vec!["\"k\"", "{\"a \" b } , c\"}"]);
+    }
+
+    #[test]
+    fn expand_unclosed_call_end_line_expands_multiline_macro_calls() {
+        let lines = vec![
+            "// header",
+            "GLOBAL_LIST_INIT(foo, list(",
+            "\t/datum/a,",
+            "\t/datum/b, // comment with )",
+            "\t\"string with )\"",
+            "))",
+            "/datum/next",
+        ];
+        assert_eq!(expand_unclosed_call_end_line(&lines, 2, 2), 6);
+        // Balanced single line stays unchanged.
+        let single = vec!["/proc/foo() return bar(1)"];
+        assert_eq!(expand_unclosed_call_end_line(&single, 1, 1), 1);
+        // Multi-line range stays unchanged.
+        assert_eq!(expand_unclosed_call_end_line(&lines, 2, 4), 4);
     }
 
     #[test]
