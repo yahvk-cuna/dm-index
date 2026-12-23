@@ -6,7 +6,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 #[command(
     name = "dm-index",
     version,
-    about = "Token-efficient DreamMaker (DM) codebase indexer and symbol slicer backed by dreammaker + SQLite"
+    about = "Token-efficient DreamMaker (DM) codebase indexer and symbol slicer backed by dreammaker + SQLite",
+    after_long_help = "Cache & Auto-Refresh:\n  Default DB: <cache_dir>/dm-index/<repo>-<hash>.sqlite ($XDG_CACHE_HOME or ~/.cache on Linux,\n  ~/Library/Caches on macOS, %LOCALAPPDATA% on Windows). Multiple paths to the same repo share one\n  cache. Queries auto-build and auto-refresh on git HEAD change (or .dme mtime in non-git repos).\n  After editing .dm files locally without committing, run `dm-index index --force`."
 )]
 pub struct Cli {
     /// DM codebase root directory
@@ -52,9 +53,15 @@ pub enum Command {
     },
 
     /// Show index metadata and freshness status
+    ///
+    /// Displays index path, file size, recorded vs. current HEAD, stale/dirty status,
+    /// and symbol counts. Never triggers a rebuild.
     Status,
 
-    /// Fuzzy-search types, procs, and macros
+    /// Fuzzy-search types, procs, macros, and top-level global vars
+    ///
+    /// Searches via FTS5 / substring matching across types, procs, macros, and
+    /// top-level global vars (type_path = '').
     Find {
         /// Search query (substring or FTS5 terms)
         query: String,
@@ -76,6 +83,10 @@ pub enum Command {
     },
 
     /// Inspect one or more DM types (inheritance, vars, overrides, procs)
+    ///
+    /// Separates own vars and procs; members in the primary definition file (def:) use
+    /// [:line] shorthand while overrides and inherited members show their relative path.
+    /// Accepts full type paths (/datum/...) or short names (ambiguous names list candidates).
     Type {
         /// One or more type paths (/datum/...) or short type names (lidocaine)
         #[arg(required = true)]
@@ -95,6 +106,12 @@ pub enum Command {
     },
 
     /// Inspect proc definitions/overrides and optionally slice source code
+    ///
+    /// Prints newest overrides first. When an exact type path does not override the proc,
+    /// prints `inherited: <requested> -> <parent> [file:start-end]`.
+    /// With --code, strips comments by default, applies --fold-macro, expands multi-line
+    /// macro calls, and appends deduplicated [macros] and [vars] footers ([vars] resolves
+    /// non-empty default values for referenced global fields such as SSmobs.wait).
     Proc {
         /// One or more proc names (acid_act) or qualified paths (/mob/.../proc/acid_act or /mob/.../acid_act)
         #[arg(required = true)]
@@ -114,7 +131,11 @@ pub enum Command {
         /// Include ..() parent proc implementations recursively
         #[arg(long)]
         with_parents: bool,
-        /// Control [macros] output in --code slices (smart, all, none)
+        /// Control [macros] footer in --code slices (smart, all, none)
+        ///
+        /// smart (default): omits pure string tags & bitmasks, keeps signatures only for
+        /// long functional macros, exempts same-file local macros, and expands nested macros.
+        /// all: include all referenced macros with full bodies. none: omit [macros].
         #[arg(long, value_enum, default_value_t = MacroMode::Smart)]
         macros: MacroMode,
         /// Keep comments in --code output (still folds --fold-macro)
@@ -129,6 +150,10 @@ pub enum Command {
     },
 
     /// Look up one or more #define macros
+    ///
+    /// Returns definitions, parameter lists, and file/line locations in load order.
+    /// Nested macro dependencies are expanded under [macros] (up to --depth, 0 disables),
+    /// and non-empty global field defaults referenced in macro bodies appear under [vars].
     Macro {
         /// One or more macro names
         #[arg(required = true)]
@@ -139,6 +164,13 @@ pub enum Command {
     },
 
     /// Look up one or more symbols of any kind (var, IDENT.member, /type.member, macro, type, proc)
+    ///
+    /// Target resolution:
+    ///   IDENT.member or /type/path.member -> effective inherited member var (including empty defaults) or proc/verb
+    ///   Bare macro name                   -> delegates to `macro` (with nested [macros] and [vars])
+    ///   Bare top-level global var         -> normalized declared type (or default) and definition location
+    ///   /type/path or /type/proc/name     -> delegates to `type` or `proc --code --with-parents`
+    #[command(verbatim_doc_comment)]
     Get {
         /// One or more symbols or dotted expressions (e.g. SSmobs.wait, REM, /datum/reagent)
         #[arg(required = true)]
@@ -146,6 +178,9 @@ pub enum Command {
     },
 
     /// Find references to a type path, proc, macro/signal, or member var
+    ///
+    /// Supports type paths, proc calls, macros/signals (COMSIG_*), and member var reads/writes
+    /// inside procs (with --kind var, automatically filters out type declarations and local vars).
     Refs {
         /// Symbol name or type path
         symbol: String,
@@ -167,6 +202,17 @@ pub enum Command {
     },
 
     /// Run a read-only SQL query against the SQLite index (or inspect its schema)
+    ///
+    /// Auto-refreshes stale indexes, runs strictly read-only, and respects --max-tokens / --json.
+    /// Run `dm-index sql --schema` first for full DDL (tables: meta, files, types, type_vars,
+    /// procs, macros, refs, symbols_fts).
+    ///
+    /// Semantics not visible in the DDL:
+    ///   type_vars  Own declarations/overrides per type only (no inheritance merge); use
+    ///              `get /type.var` or `type --inherited` for effective values.
+    ///              is_decl = 1 declares a new var, 0 overrides an inherited default.
+    ///   refs.kind  One of type | proc | macro | var.
+    #[command(verbatim_doc_comment)]
     Sql {
         /// Read-only SQL query (SELECT / WITH / EXPLAIN)
         #[arg(required_unless_present = "schema")]
