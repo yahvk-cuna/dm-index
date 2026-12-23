@@ -4,9 +4,17 @@ Follow these steps to install the `dm-index` CLI and its agent skill/plugin for 
 
 ## 1. Install the `dm-index` CLI
 
-First check whether `dm-index` is already available on `PATH` (`dm-index --version`). If it is missing or needs upgrading, install it using the best available method:
+First check whether `dm-index` is already available on `PATH` (`dm-index --version`). If it is missing or needs upgrading, choose the option below that best fits the user's environment (or ask the user if unsure):
 
-### Option A: Prebuilt binary from GitHub Releases (recommended)
+### Option A: Nix
+
+In a Nix environment (e.g. `IN_NIX_SHELL`, `flake.nix`/`shell.nix`/`.envrc`, NixOS, nix-darwin, Home Manager), prefer declarative installation:
+
+- **Nix devShell**: If running inside a Nix devShell or a repo that defines one, find the corresponding Nix file and add `github:yahvk-cuna/dm-index` (`packages.<system>.default`) to that devShell.
+- **System / user Nix config**: Add `dm-index` to the user's declarative NixOS, nix-darwin, or Home Manager configuration.
+- **Imperative**: `nix profile install github:yahvk-cuna/dm-index` (consider asking the user whether they prefer Nix or a prebuilt binary before installing imperatively).
+
+### Option B: Prebuilt binary from GitHub Releases
 
 1. Detect the host OS and CPU architecture, and map it to one of the release archives at `https://github.com/yahvk-cuna/dm-index/releases/latest`:
    - Linux x86_64: `dm-index-<tag>-x86_64-unknown-linux-gnu.tar.gz`
@@ -14,14 +22,6 @@ First check whether `dm-index` is already available on `PATH` (`dm-index --versi
    - macOS Apple Silicon: `dm-index-<tag>-aarch64-apple-darwin.tar.gz`
    - Windows x86_64: `dm-index-<tag>-x86_64-pc-windows-msvc.zip`
 2. Download the matching archive and `SHA256SUMS` from the latest release, verify the checksum, extract the `dm-index` (or `dm-index.exe`) binary, and place it into a user-writable directory on `PATH` (for example `~/.local/bin` on Linux/macOS, adding it to the shell profile if not already in `PATH`).
-
-### Option B: Nix
-
-If Nix with flakes is available:
-
-```bash
-nix profile install github:yahvk-cuna/dm-index
-```
 
 ### Option C: Cargo (build from source)
 
@@ -63,6 +63,8 @@ Run:
 ```bash
 dm-index --version
 ```
+
+If installed into a Nix devShell, verify inside the updated devShell (e.g. `nix develop -c dm-index --version`) and remind the user to reload it.
 
 ## 4. Share Post-Install & Project Integration Tips
 

@@ -39,11 +39,10 @@
 
 从 [GitHub Releases](https://github.com/yahvk-cuna/dm-index/releases/latest) 下载预编译二进制文件（Linux x86_64/arm64、macOS Apple Silicon、Windows x86_64），或通过 Nix / Cargo 安装：
 
-```bash
-# Nix
-nix profile install github:yahvk-cuna/dm-index
+- **Nix**：将 `github:yahvk-cuna/dm-index`（`packages.<system>.default`）添加到项目的 Nix `devShell`，或你的 NixOS / nix-darwin / Home Manager 配置中。
+- **Cargo**：
 
-# Cargo
+```bash
 cargo install --git https://github.com/yahvk-cuna/dm-index
 ```
 

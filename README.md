@@ -39,11 +39,10 @@ Prefer to set things up yourself? Follow [Manual Install](#manual-install) below
 
 Download a prebuilt binary from [GitHub Releases](https://github.com/yahvk-cuna/dm-index/releases/latest) (Linux x86_64/arm64, macOS Apple Silicon, Windows x86_64), or install via Nix / Cargo:
 
-```bash
-# Nix
-nix profile install github:yahvk-cuna/dm-index
+- **Nix**: Add `github:yahvk-cuna/dm-index` (`packages.<system>.default`) to your project's Nix `devShell` or your NixOS / nix-darwin / Home Manager configuration.
+- **Cargo**:
 
-# Cargo
+```bash
 cargo install --git https://github.com/yahvk-cuna/dm-index
 ```
 
