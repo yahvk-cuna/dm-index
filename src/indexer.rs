@@ -8,8 +8,8 @@ use dreammaker as dm;
 use rusqlite::{Connection, params};
 
 use crate::db::{
-    IndexBuildLock, SCHEMA_VERSION, create_indexes, create_schema, file_mtime_secs,
-    git_head_commit, is_index_stale, to_rel_path,
+    IndexBuildLock, SCHEMA_VERSION, WRITABLE_DB_HINT, create_indexes, create_schema,
+    file_mtime_secs, git_head_commit, is_index_stale, to_rel_path,
 };
 use crate::slicer::{
     LexedSource, extract_macro_arg_refs_in_lex, extract_var_raw_expr_in_lex, last_code_line_in_lex,
@@ -455,13 +455,22 @@ pub fn build_index_with_context(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(db_parent)
-        .with_context(|| format!("failed to create dir {}", db_parent.display()))?;
+    fs::create_dir_all(db_parent).with_context(|| {
+        format!(
+            "failed to create dir {} ({WRITABLE_DB_HINT})",
+            db_parent.display()
+        )
+    })?;
     let tmp_db = tempfile::Builder::new()
         .prefix(".dm-index-")
         .suffix(".sqlite.tmp")
         .tempfile_in(db_parent)
-        .with_context(|| format!("failed to create temp db in {}", db_parent.display()))?;
+        .with_context(|| {
+            format!(
+                "failed to create temp db in {} ({WRITABLE_DB_HINT})",
+                db_parent.display()
+            )
+        })?;
 
     let mut conn = Connection::open(tmp_db.path())
         .with_context(|| format!("failed to open temp db {}", tmp_db.path().display()))?;
@@ -911,7 +920,7 @@ pub fn build_index_with_context(
 
     tmp_db.persist(db_path).map_err(|e| {
         anyhow!(
-            "failed to persist temp db to {}: {}",
+            "failed to persist temp db to {} ({WRITABLE_DB_HINT}): {}",
             db_path.display(),
             e.error
         )

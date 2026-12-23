@@ -121,6 +121,10 @@ pub fn lock_path_for(db_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// Appended to index write failures (e.g. a sandboxed shell that cannot write the default cache dir).
+pub const WRITABLE_DB_HINT: &str =
+    "index location must be writable; pass --db <FILE> or set DM_INDEX_DB to a writable path";
+
 pub struct IndexBuildLock {
     file: fs::File,
 }
@@ -132,15 +136,24 @@ impl IndexBuildLock {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create dir {}", parent.display()))?;
+        fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "failed to create dir {} ({WRITABLE_DB_HINT})",
+                parent.display()
+            )
+        })?;
         let file = fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(&lock_path)
-            .with_context(|| format!("failed to open lock file {}", lock_path.display()))?;
+            .with_context(|| {
+                format!(
+                    "failed to open lock file {} ({WRITABLE_DB_HINT})",
+                    lock_path.display()
+                )
+            })?;
         match file.try_lock() {
             Ok(()) => Ok(Self { file }),
             Err(fs::TryLockError::WouldBlock) => {
