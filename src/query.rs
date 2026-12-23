@@ -2991,7 +2991,7 @@ pub fn cmd_refs(
             break;
         }
     }
-    Ok(budget.finish("narrow with --kind type|proc|macro or --file <substr>"))
+    Ok(budget.finish("narrow with --kind type|proc|macro|var or --file <substr>"))
 }
 
 pub fn cmd_children(
