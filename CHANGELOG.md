@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-24
+
 ### Added
 - Qualified member path resolution in `refs` (`/type/var`, `/type.var`, `/type/var/name`, `/type/proc/name`, `/type/verb/name`, `/proc/name`, `/var/name`), resolving to bare-name references ranked by relevance (`[hierarchy]` -> `[overrides]` -> `[co-ref]` -> `[other]`) without dropping any potential matches.
 - Subtype `var` override reporting (`[overrides]`) in qualified `refs` queries (respecting `--file`), plus `tier` (and `value` for overrides) in `--json` output.
@@ -35,5 +37,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Emit `/verb/` for verb parents in `parent_def`.
 - Bump MSRV to 1.91 and use `str::floor_char_boundary` for UTF-8 safe slicing.
 
-[Unreleased]: https://github.com/yahvk-cuna/dm-index/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/yahvk-cuna/dm-index/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/yahvk-cuna/dm-index/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/yahvk-cuna/dm-index/releases/tag/v0.1.0
