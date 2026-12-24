@@ -17,6 +17,7 @@
 - **Token 效率优先**：默认输出紧凑纯文本（保留 `--json` 供脚本消费）；所有查询命令须遵守 `--max-tokens` 预算护栏，截断时输出准确总数（`shown/total`）与缩小范围提示。
 - **索引一致性与静默解析**：所有文件路径统一归一化为相对 `--root` 的 `/` 分隔路径；建库期间静音 `dreammaker` 诊断输出（避免污染 stdout/`--json`），通过临时文件原子替换落盘；查询时自动对比 git `HEAD`（非 git 目录回退 `.dme` mtime）刷新陈旧索引。
 - **Schema 变更须升版本**：修改 SQLite 表结构或索引内容语义时，必须递增 `src/db.rs` 的 `SCHEMA_VERSION`，使旧索引自动重建。
+- **同步维护 CHANGELOG**：完成面向用户的变更（新增功能、行为调整、Bug 修复等）时，同步按 Keep a Changelog 2.0.0 格式更新 `CHANGELOG.md` 的 `[Unreleased]` 对应小节（`Added` / `Changed` / `Deprecated` / `Removed` / `Fixed` / `Security`）。
 
 ## 常用验证命令
 
