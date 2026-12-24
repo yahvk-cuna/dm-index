@@ -34,3 +34,4 @@ nix flake check
 - 沙盒内允许访问 `index.crates.io`，新增依赖时可直接先在沙盒内运行 `cargo add` 解析版本并更新 `Cargo.lock`（仅下载新 `.crate` 包到 `~/.cargo` 时再单独执行 `cargo fetch`）。
 - Nix 纯 Flake 评估仅可见已跟踪文件，新增（未跟踪）文件需先 `git add`（或 `git add -N`）再跑 `nix flake check`。
 - 升级 `Cargo.toml` 中 `SpacemanDMM` 的 `rev` 后，须同步更新 `flake.nix` 中 `vendorCargoDeps.outputHashes` 的 key 与 hash。
+- 发版 bump version 统一使用 `cargo release <patch|minor|major> --execute`（配置见 `release.toml`，会同步更新 `Cargo.toml`、`Cargo.lock`、三个插件清单 `plugin.json` 与 `CHANGELOG.md` 并创建 commit 与 `v*` tag；默认 `push = false`，确认后手动执行 `git push origin master --follow-tags`）。
