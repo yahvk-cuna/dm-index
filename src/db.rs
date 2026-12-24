@@ -12,6 +12,10 @@ use xxhash_rust::xxh3::xxh3_64;
 
 pub const SCHEMA_VERSION: &str = "3";
 
+/// Maximum number of per-commit default cache files kept per `(root, dme)` pair.
+pub const DEFAULT_MAX_CACHES_PER_REPO: usize = 3;
+
+const HEAD_HASH_PREFIX_LEN: usize = 12;
 const STALE_TMP_AGE_SECS: u64 = 3600;
 const SECS_PER_DAY: u64 = 86_400;
 
@@ -21,8 +25,7 @@ pub fn default_cache_dir() -> PathBuf {
         .join("dm-index")
 }
 
-pub fn default_db_path(root: &Path, dme_path: &Path) -> PathBuf {
-    let cache_dir = default_cache_dir();
+fn repo_cache_key(root: &Path, dme_path: &Path) -> String {
     let canon_root = fs::canonicalize(root).ok();
     let canonical = canon_root.as_deref().unwrap_or(root);
     let name = canonical
@@ -38,7 +41,106 @@ pub fn default_db_path(root: &Path, dme_path: &Path) -> PathBuf {
     hash_input.push(0);
     hash_input.extend_from_slice(dme_rel.as_bytes());
     let hash = xxh3_64(&hash_input);
-    cache_dir.join(format!("{name}-{hash:016x}.sqlite"))
+    format!("{name}-{hash:016x}")
+}
+
+fn default_db_path_in_dir(
+    cache_dir: &Path,
+    root: &Path,
+    dme_path: &Path,
+    head_commit: Option<&str>,
+) -> PathBuf {
+    let key = repo_cache_key(root, dme_path);
+    match head_commit.filter(|h| !h.is_empty()) {
+        Some(head) => {
+            let short = &head[..head.floor_char_boundary(HEAD_HASH_PREFIX_LEN.min(head.len()))];
+            cache_dir.join(format!("{key}-{short}.sqlite"))
+        }
+        None => cache_dir.join(format!("{key}.sqlite")),
+    }
+}
+
+pub fn default_db_path(root: &Path, dme_path: &Path) -> PathBuf {
+    let cache_dir = default_cache_dir();
+    let head = git_head_commit(root);
+    default_db_path_in_dir(&cache_dir, root, dme_path, head.as_deref())
+}
+
+/// Best-effort LRU timestamp update on cache hit.
+///
+/// Updates file `mtime` rather than relying on `atime`, because many filesystems mount with
+/// `relatime`/`noatime`. Never fails queries if the cache file is read-only.
+pub fn touch_cache_entry(db_path: &Path) {
+    if let Ok(file) = fs::OpenOptions::new().write(true).open(db_path) {
+        let _ = file.set_modified(SystemTime::now());
+    }
+}
+
+fn is_sibling_cache_file(file_name: &str, key: &str) -> bool {
+    let Some(rest) = file_name.strip_prefix(key) else {
+        return false;
+    };
+    if rest == ".sqlite" {
+        return true;
+    }
+    let Some(suffix) = rest.strip_prefix('-') else {
+        return false;
+    };
+    let Some(commit) = suffix.strip_suffix(".sqlite") else {
+        return false;
+    };
+    !commit.is_empty() && commit.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn evict_old_repo_caches_in_dir(cache_dir: &Path, key: &str, keep_path: &Path, max_keep: usize) {
+    if max_keep == 0 || !cache_dir.exists() {
+        return;
+    }
+    let Ok(read_dir) = fs::read_dir(cache_dir) else {
+        return;
+    };
+    let keep_name = keep_path.file_name();
+    let mut siblings: Vec<(SystemTime, String, PathBuf)> = Vec::new();
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        if path.file_name() == keep_name {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !is_sibling_cache_file(file_name, key) {
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+        siblings.push((mtime, file_name.to_owned(), path));
+    }
+
+    let keep_siblings = max_keep.saturating_sub(1);
+    if siblings.len() <= keep_siblings {
+        return;
+    }
+
+    // Most recently accessed first; break ties deterministically by name.
+    siblings.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, _, old_path) in siblings.into_iter().skip(keep_siblings) {
+        if fs::remove_file(&old_path).is_ok() {
+            try_remove_companion_lock(&old_path);
+        }
+    }
+}
+
+/// Remove the least-recently-accessed default cache files for `(root, dme_path)` beyond `max_keep`.
+pub fn evict_old_repo_caches(root: &Path, dme_path: &Path, keep_path: &Path, max_keep: usize) {
+    let cache_dir = default_cache_dir();
+    let key = repo_cache_key(root, dme_path);
+    evict_old_repo_caches_in_dir(&cache_dir, &key, keep_path, max_keep);
 }
 
 fn sanitize_repo_name(name: &str) -> String {

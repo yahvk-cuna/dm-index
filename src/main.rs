@@ -12,8 +12,9 @@ use clap::Parser;
 
 use crate::cli::{CacheCommand, Cli, Command};
 use crate::db::{
-    cmd_cache_clear, cmd_cache_ls, cmd_cache_prune, default_db_path, git_head_commit, git_is_dirty,
-    is_index_stale, open_readonly,
+    DEFAULT_MAX_CACHES_PER_REPO, cmd_cache_clear, cmd_cache_ls, cmd_cache_prune, default_db_path,
+    evict_old_repo_caches, git_head_commit, git_is_dirty, is_index_stale, open_readonly,
+    touch_cache_entry,
 };
 use crate::indexer::{EnsureIndexResult, ensure_index, prepare_context};
 use crate::query::{
@@ -80,9 +81,17 @@ fn run() -> Result<()> {
             || {},
         )? {
             EnsureIndexResult::UpToDate | EnsureIndexResult::WaitedAndUpToDate => {
+                if cli.db.is_none() {
+                    touch_cache_entry(&db_path);
+                }
                 return print_up_to_date(&cli, &db_path, Some(&dme_path));
             }
-            EnsureIndexResult::Built(stats) => stats,
+            EnsureIndexResult::Built(stats) => {
+                if cli.db.is_none() {
+                    evict_old_repo_caches(root, &dme_path, &db_path, DEFAULT_MAX_CACHES_PER_REPO);
+                }
+                stats
+            }
         };
         if cli.json {
             let head = git_head_commit(root).unwrap_or_default();
@@ -148,30 +157,51 @@ fn run() -> Result<()> {
                     db_path.display()
                 ));
             }
-        } else if let EnsureIndexResult::Built(stats) = ensure_index(
-            ctx,
-            dme_path,
-            root,
-            &db_path,
-            false,
-            || {
-                eprintln!(
-                    "dm-index: waiting for ongoing index build at {}...",
-                    db_path.display()
-                );
-            },
-            || {
-                eprintln!("dm-index: building index at {}...", db_path.display());
-            },
-        )? {
-            eprintln!(
-                "dm-index: indexed {} ({} types, {} procs, {} macros) in {}ms",
-                stats.dme_rel,
-                stats.type_count,
-                stats.proc_count,
-                stats.macro_count,
-                stats.elapsed_ms
-            );
+            if cli.db.is_none() {
+                touch_cache_entry(&db_path);
+            }
+        } else {
+            let dme_for_evict = dme_path.clone();
+            match ensure_index(
+                ctx,
+                dme_path,
+                root,
+                &db_path,
+                false,
+                || {
+                    eprintln!(
+                        "dm-index: waiting for ongoing index build at {}...",
+                        db_path.display()
+                    );
+                },
+                || {
+                    eprintln!("dm-index: building index at {}...", db_path.display());
+                },
+            )? {
+                EnsureIndexResult::Built(stats) => {
+                    if cli.db.is_none() {
+                        evict_old_repo_caches(
+                            root,
+                            &dme_for_evict,
+                            &db_path,
+                            DEFAULT_MAX_CACHES_PER_REPO,
+                        );
+                    }
+                    eprintln!(
+                        "dm-index: indexed {} ({} types, {} procs, {} macros) in {}ms",
+                        stats.dme_rel,
+                        stats.type_count,
+                        stats.proc_count,
+                        stats.macro_count,
+                        stats.elapsed_ms
+                    );
+                }
+                EnsureIndexResult::UpToDate | EnsureIndexResult::WaitedAndUpToDate => {
+                    if cli.db.is_none() {
+                        touch_cache_entry(&db_path);
+                    }
+                }
+            }
         }
         (db_path, None)
     };

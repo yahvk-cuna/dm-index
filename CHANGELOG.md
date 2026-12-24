@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Shard default cache files by the 12-character git `HEAD` commit prefix (`<repo>-<hash>-<head12>.sqlite`, falling back to `<repo>-<hash>.sqlite` outside git) so switching between indexed branches/commits reuses existing caches without rebuilding.
+- Automatically evict the least-recently-accessed default cache files beyond 3 entries per `(root, dme)` pair on index build; update cache `mtime` on cache hits (best-effort) so LRU tracking works even on `relatime`/`noatime` filesystems.
+
 ## [0.2.0] - 2026-12-24
 
 ### Added

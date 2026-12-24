@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand, ValueEnum};
     name = "dm-index",
     version,
     about = "Token-efficient DreamMaker (DM) codebase indexer and symbol slicer backed by dreammaker + SQLite",
-    after_long_help = "Cache & Auto-Refresh:\n  Default DB: <cache_dir>/dm-index/<repo>-<hash>.sqlite ($XDG_CACHE_HOME or ~/.cache on Linux,\n  ~/Library/Caches on macOS, %LOCALAPPDATA% on Windows). Multiple paths to the same repo share one\n  cache. Queries auto-build and auto-refresh on git HEAD change (or .dme mtime in non-git repos).\n  After editing .dm files locally without committing, run `dm-index index --force`."
+    after_long_help = "Cache & Auto-Refresh:\n  Default DB: <cache_dir>/dm-index/<repo>-<hash>-<head12>.sqlite in git repos (or <repo>-<hash>.sqlite\n  outside git), under $XDG_CACHE_HOME or ~/.cache on Linux, ~/Library/Caches on macOS, %LOCALAPPDATA%\n  on Windows. Switching between indexed commits reuses cached indexes; up to 3 most recently accessed\n  commits are kept per repo and .dme entry. Queries auto-build and auto-refresh on commit change (or\n  .dme mtime in non-git repos). After editing .dm files locally without committing, run `dm-index index --force`."
 )]
 pub struct Cli {
     /// DM codebase root directory
@@ -18,7 +18,7 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub dme: Option<PathBuf>,
 
-    /// SQLite index path (defaults to <cache_dir>/dm-index/<repo>-<hash>.sqlite)
+    /// SQLite index path (defaults to <cache_dir>/dm-index/<repo>-<hash>-<head12>.sqlite)
     #[arg(long, global = true, env = "DM_INDEX_DB")]
     pub db: Option<PathBuf>,
 
