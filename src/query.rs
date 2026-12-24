@@ -2918,6 +2918,274 @@ pub fn cmd_get(conn: &Connection, opts: &QueryOpts, symbols: &[String]) -> Resul
     Ok(out)
 }
 
+struct QualifiedRefTarget {
+    owner: String,
+    member: String,
+    is_global: bool,
+    kinds: Vec<RefKind>,
+    hierarchy_ancestors: HashSet<String>,
+}
+
+fn type_exists(conn: &Connection, path: &str) -> Result<bool> {
+    let found: Option<i64> = conn
+        .query_row("SELECT 1 FROM types WHERE path = ?1 LIMIT 1", [path], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    Ok(found.is_some())
+}
+
+fn parse_qualified_ref_target(
+    conn: &Connection,
+    sym: &str,
+    explicit_kind: Option<RefKind>,
+) -> Result<Option<QualifiedRefTarget>> {
+    if matches!(explicit_kind, Some(RefKind::Type | RefKind::Macro)) || !sym.starts_with('/') {
+        return Ok(None);
+    }
+
+    let (owner, member, hint_kind) = if let Some((o, m)) = sym
+        .rsplit_once("/proc/")
+        .or_else(|| sym.rsplit_once("/verb/"))
+    {
+        if explicit_kind == Some(RefKind::Var) || m.is_empty() || m.contains('/') {
+            return Ok(None);
+        }
+        (o, m, Some(RefKind::Proc))
+    } else if let Some((o, m)) = sym.rsplit_once("/var/") {
+        if explicit_kind == Some(RefKind::Proc) || m.is_empty() || m.contains('/') {
+            return Ok(None);
+        }
+        (o, m, Some(RefKind::Var))
+    } else if let Some((o, m)) = sym.rsplit_once('.') {
+        if !o.starts_with('/') || m.is_empty() || m.contains('/') {
+            return Ok(None);
+        }
+        (o, m, None)
+    } else {
+        if type_exists(conn, sym)? {
+            return Ok(None);
+        }
+        let Some((o, m)) = sym.rsplit_once('/') else {
+            return Ok(None);
+        };
+        if o.is_empty() || m.is_empty() {
+            return Ok(None);
+        }
+        (o, m, None)
+    };
+
+    let effective_kind = explicit_kind.or(hint_kind);
+    let check_var = effective_kind != Some(RefKind::Proc);
+    let check_proc = effective_kind != Some(RefKind::Var);
+
+    if owner.is_empty() {
+        let has_var = check_var
+            && conn
+                .query_row(
+                    "SELECT 1 FROM type_vars WHERE type_path = '' AND name = ?1 LIMIT 1",
+                    [member],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?
+                .is_some();
+        let has_proc = check_proc
+            && conn
+                .query_row(
+                    "SELECT 1 FROM procs WHERE owner_path = '' AND name = ?1 LIMIT 1",
+                    [member],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?
+                .is_some();
+        if !has_var && !has_proc {
+            return Ok(None);
+        }
+        let mut kinds = Vec::new();
+        if has_var {
+            kinds.push(RefKind::Var);
+        }
+        if has_proc {
+            kinds.push(RefKind::Proc);
+        }
+        return Ok(Some(QualifiedRefTarget {
+            owner: String::new(),
+            member: member.to_owned(),
+            is_global: true,
+            kinds,
+            hierarchy_ancestors: HashSet::new(),
+        }));
+    }
+
+    if !type_exists(conn, owner)? {
+        return Ok(None);
+    }
+
+    // Collect ancestors starting at `owner` up through `types.parent_path`.
+    let mut ancestors: Vec<String> = Vec::new();
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut cur = owner.to_owned();
+    let mut parent_stmt = conn.prepare("SELECT parent_path FROM types WHERE path = ?1")?;
+    while !cur.is_empty() && visited.insert(cur.clone()) {
+        ancestors.push(cur.clone());
+        let parent: Option<String> = parent_stmt
+            .query_row([&cur], |r| r.get(0))
+            .optional()?
+            .flatten();
+        match parent {
+            Some(p) if !p.is_empty() => cur = p,
+            _ => break,
+        }
+    }
+
+    let mut highest_var_idx: Option<usize> = None;
+    let mut highest_proc_idx: Option<usize> = None;
+    if check_var {
+        let mut var_stmt =
+            conn.prepare("SELECT 1 FROM type_vars WHERE type_path = ?1 AND name = ?2 LIMIT 1")?;
+        for (idx, anc) in ancestors.iter().enumerate() {
+            if var_stmt
+                .query_row(params![anc, member], |r| r.get::<_, i64>(0))
+                .optional()?
+                .is_some()
+            {
+                highest_var_idx = Some(idx);
+            }
+        }
+    }
+    if check_proc {
+        let mut proc_stmt =
+            conn.prepare("SELECT 1 FROM procs WHERE owner_path = ?1 AND name = ?2 LIMIT 1")?;
+        for (idx, anc) in ancestors.iter().enumerate() {
+            if proc_stmt
+                .query_row(params![anc, member], |r| r.get::<_, i64>(0))
+                .optional()?
+                .is_some()
+            {
+                highest_proc_idx = Some(idx);
+            }
+        }
+    }
+
+    let has_var = highest_var_idx.is_some();
+    let has_proc = highest_proc_idx.is_some();
+    if !has_var && !has_proc {
+        return Ok(None);
+    }
+
+    let mut kinds = Vec::new();
+    if let Some(k) = effective_kind {
+        kinds.push(k);
+    } else {
+        if has_var {
+            kinds.push(RefKind::Var);
+        }
+        if has_proc {
+            kinds.push(RefKind::Proc);
+        }
+    }
+
+    let max_idx = match (
+        kinds.contains(&RefKind::Var),
+        kinds.contains(&RefKind::Proc),
+    ) {
+        (true, true) => highest_var_idx.max(highest_proc_idx).unwrap_or(0),
+        (true, false) => highest_var_idx.unwrap_or(0),
+        (false, true) => highest_proc_idx.unwrap_or(0),
+        (false, false) => 0,
+    };
+    let hierarchy_ancestors: HashSet<String> = ancestors.into_iter().take(max_idx + 1).collect();
+
+    Ok(Some(QualifiedRefTarget {
+        owner: owner.to_owned(),
+        member: member.to_owned(),
+        is_global: false,
+        kinds,
+        hierarchy_ancestors,
+    }))
+}
+
+fn collect_subtree_types(conn: &Connection, root_path: &str) -> Result<HashSet<String>> {
+    let mut subtree: HashSet<String> = HashSet::new();
+    let mut stack: Vec<String> = vec![root_path.to_owned()];
+    let mut stmt = conn.prepare("SELECT path FROM types WHERE parent_path = ?1")?;
+    while let Some(cur) = stack.pop() {
+        if !subtree.insert(cur.clone()) {
+            continue;
+        }
+        let children: Vec<String> = stmt
+            .query_map([&cur], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        stack.extend(children);
+    }
+    Ok(subtree)
+}
+
+#[allow(clippy::type_complexity)]
+fn collect_co_ref_contexts(
+    conn: &Connection,
+    owner: &str,
+    subtree_types: &HashSet<String>,
+) -> Result<(HashSet<(Option<String>, String)>, HashSet<i64>)> {
+    let mut co_ref_procs: HashSet<(Option<String>, String)> = HashSet::new();
+    let mut co_ref_files: HashSet<i64> = HashSet::new();
+
+    if let Some(fid) = conn
+        .query_row("SELECT file_id FROM types WHERE path = ?1", [owner], |r| {
+            r.get::<_, Option<i64>>(0)
+        })
+        .optional()?
+        .flatten()
+    {
+        co_ref_files.insert(fid);
+    }
+
+    let (sql, bind_vals): (String, Vec<Value>) = if subtree_types.len() <= 400 {
+        let placeholders = std::iter::repeat_n("?", subtree_types.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT from_owner, from_proc, file_id FROM refs WHERE kind = 'type' AND symbol IN ({placeholders})"
+        );
+        let vals = subtree_types
+            .iter()
+            .map(|s| Value::from(s.clone()))
+            .collect();
+        (sql, vals)
+    } else {
+        (
+            "SELECT from_owner, from_proc, file_id FROM refs WHERE kind = 'type' AND symbol = ?1"
+                .to_owned(),
+            vec![Value::from(owner.to_owned())],
+        )
+    };
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(bind_vals), |r| {
+        Ok((
+            r.get::<_, Option<String>>(0)?,
+            r.get::<_, Option<String>>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (from_owner, from_proc, file_id) = row?;
+        if let Some(proc_name) = from_proc {
+            co_ref_procs.insert((from_owner, proc_name));
+        }
+        co_ref_files.insert(file_id);
+    }
+    Ok((co_ref_procs, co_ref_files))
+}
+
+fn compact_var_override_value(const_value: Option<&str>, raw_expr: Option<&str>) -> Option<String> {
+    const_value
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| raw_expr.map(str::trim).filter(|s| !s.is_empty()))
+        .map(str::to_owned)
+}
+
 pub fn cmd_refs(
     conn: &Connection,
     opts: &QueryOpts,
@@ -2926,8 +3194,10 @@ pub fn cmd_refs(
     file_filter: Option<&str>,
 ) -> Result<String> {
     let sym = symbol.trim();
-    let kind_str = kind.map(RefKind::as_str);
-    let file_like = file_filter.map(|f| format!("%{}%", escape_like(&normalize_rel_path(f))));
+    let norm_file_filter = file_filter.map(normalize_rel_path);
+    let file_like = norm_file_filter
+        .as_deref()
+        .map(|f| format!("%{}%", escape_like(f)));
 
     #[derive(Serialize)]
     struct RefOut {
@@ -2937,17 +3207,88 @@ pub fn cmd_refs(
         line: i64,
         from_owner: Option<String>,
         from_proc: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tier: Option<&'static str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        value: Option<String>,
     }
 
-    let mut sql = String::from(
-        "SELECT r.symbol, r.kind, f.rel_path, r.line, r.from_owner, r.from_proc
+    let Some(target) = parse_qualified_ref_target(conn, sym, kind)? else {
+        let kind_str = kind.map(RefKind::as_str);
+        let mut sql = String::from(
+            "SELECT r.symbol, r.kind, f.rel_path, r.line, r.from_owner, r.from_proc
+             FROM refs r JOIN files f ON r.file_id = f.id
+             WHERE r.symbol = ?",
+        );
+        let mut bind_vals: Vec<Value> = vec![Value::from(sym.to_owned())];
+        if let Some(ks) = kind_str {
+            sql.push_str(" AND r.kind = ?");
+            bind_vals.push(Value::from(ks.to_owned()));
+        }
+        if let Some(fl) = file_like {
+            sql.push_str(" AND f.rel_path LIKE ? ESCAPE '\\'");
+            bind_vals.push(Value::from(fl));
+        }
+        sql.push_str(" ORDER BY f.rel_path, r.line");
+
+        let mut stmt = conn.prepare(&sql)?;
+        let rows: Vec<RefOut> = stmt
+            .query_map(rusqlite::params_from_iter(bind_vals), |r| {
+                Ok(RefOut {
+                    symbol: r.get(0)?,
+                    kind: r.get(1)?,
+                    file: r.get(2)?,
+                    line: r.get(3)?,
+                    from_owner: r.get(4)?,
+                    from_proc: r.get(5)?,
+                    tier: None,
+                    value: None,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+
+        if opts.json {
+            return pack_json_items(rows, opts.max_tokens);
+        }
+        if rows.is_empty() {
+            return Ok(format!("no refs found for '{sym}'\n"));
+        }
+
+        let total_refs = rows.len();
+        let mut budget = TokenBudget::new(opts.max_tokens);
+        budget.set_total(total_refs);
+        for r in rows {
+            let loc = format!("[{}:{}]", r.file, r.line);
+            let line = match (&r.from_owner, &r.from_proc) {
+                (Some(o), Some(p)) if !o.is_empty() => format!("{o}/{p}  {loc}\n"),
+                (_, Some(p)) => format!("{p}  {loc}\n"),
+                (Some(o), None) if !o.is_empty() => format!("{o}  {loc}\n"),
+                _ => format!("{loc}\n"),
+            };
+            if !budget.try_push_item(&line) {
+                break;
+            }
+        }
+        return Ok(budget.finish("narrow with --kind type|proc|macro|var or --file <substr>"));
+    };
+
+    let kind_label = match target.kinds.as_slice() {
+        [k] => k.as_str(),
+        _ => "var/proc",
+    };
+    let show_kind_tag = target.kinds.len() > 1;
+
+    let kind_placeholders = std::iter::repeat_n("?", target.kinds.len())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut sql = format!(
+        "SELECT r.symbol, r.kind, f.rel_path, r.line, r.from_owner, r.from_proc, r.file_id
          FROM refs r JOIN files f ON r.file_id = f.id
-         WHERE r.symbol = ?",
+         WHERE r.symbol = ? AND r.kind IN ({kind_placeholders})"
     );
-    let mut bind_vals: Vec<Value> = vec![Value::from(sym.to_owned())];
-    if let Some(ks) = kind_str {
-        sql.push_str(" AND r.kind = ?");
-        bind_vals.push(Value::from(ks.to_owned()));
+    let mut bind_vals: Vec<Value> = vec![Value::from(target.member.clone())];
+    for k in &target.kinds {
+        bind_vals.push(Value::from(k.as_str().to_owned()));
     }
     if let Some(fl) = file_like {
         sql.push_str(" AND f.rel_path LIKE ? ESCAPE '\\'");
@@ -2956,42 +3297,231 @@ pub fn cmd_refs(
     sql.push_str(" ORDER BY f.rel_path, r.line");
 
     let mut stmt = conn.prepare(&sql)?;
-    let rows: Vec<RefOut> = stmt
+    let raw_rows: Vec<(RefOut, i64)> = stmt
         .query_map(rusqlite::params_from_iter(bind_vals), |r| {
-            Ok(RefOut {
-                symbol: r.get(0)?,
-                kind: r.get(1)?,
-                file: r.get(2)?,
-                line: r.get(3)?,
-                from_owner: r.get(4)?,
-                from_proc: r.get(5)?,
-            })
+            Ok((
+                RefOut {
+                    symbol: r.get(0)?,
+                    kind: r.get(1)?,
+                    file: r.get(2)?,
+                    line: r.get(3)?,
+                    from_owner: r.get(4)?,
+                    from_proc: r.get(5)?,
+                    tier: None,
+                    value: None,
+                },
+                r.get(6)?,
+            ))
         })?
         .collect::<rusqlite::Result<_>>()?;
 
-    if opts.json {
-        return pack_json_items(rows, opts.max_tokens);
-    }
-    if rows.is_empty() {
-        return Ok(format!("no refs found for '{sym}'\n"));
+    let format_ref_line = |r: &RefOut| -> String {
+        let loc = format!("[{}:{}]", r.file, r.line);
+        let ktag = if show_kind_tag {
+            format!(" ({})", r.kind)
+        } else {
+            String::new()
+        };
+        match (&r.from_owner, &r.from_proc) {
+            (Some(o), Some(p)) if !o.is_empty() => format!("{o}/{p}{ktag}  {loc}\n"),
+            (_, Some(p)) => format!("{p}{ktag}  {loc}\n"),
+            (Some(o), None) if !o.is_empty() => format!("{o}{ktag}  {loc}\n"),
+            _ => format!("{loc}{ktag}\n"),
+        }
+    };
+
+    if target.is_global {
+        let rows: Vec<RefOut> = raw_rows.into_iter().map(|(r, _)| r).collect();
+        if opts.json {
+            return pack_json_items(rows, opts.max_tokens);
+        }
+        if rows.is_empty() {
+            return Ok(format!(
+                "no refs found for '{sym}' (checked bare {kind_label} '{}')\n",
+                target.member
+            ));
+        }
+        let mut budget = TokenBudget::new(opts.max_tokens);
+        budget.set_total(rows.len());
+        budget.push_header(&format!(
+            "[resolved {sym} -> global {kind_label} '{}']\n",
+            target.member
+        ));
+        for r in &rows {
+            if !budget.try_push_item(&format_ref_line(r)) {
+                break;
+            }
+        }
+        return Ok(budget.finish("narrow with --file <substr> or increase --max-tokens"));
     }
 
-    let total_refs = rows.len();
+    let subtree_types = collect_subtree_types(conn, &target.owner)?;
+    let (co_ref_procs, co_ref_files) =
+        collect_co_ref_contexts(conn, &target.owner, &subtree_types)?;
+
+    // Collect subtype var overrides when querying var references.
+    let mut override_rows: Vec<RefOut> = Vec::new();
+    if target.kinds.contains(&RefKind::Var) {
+        let mut ov_stmt = conn.prepare(
+            "SELECT v.type_path, v.const_value, v.raw_expr, f.rel_path, v.line
+             FROM type_vars v LEFT JOIN files f ON v.file_id = f.id
+             WHERE v.name = ?1
+             ORDER BY v.type_path, v.load_order DESC",
+        )?;
+        let mut seen_ov_types: HashSet<String> = HashSet::new();
+        let iter = ov_stmt.query_map([&target.member], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<i64>>(4)?,
+            ))
+        })?;
+        for item in iter {
+            let (tp, cv, re, file, line) = item?;
+            if tp == target.owner
+                || !subtree_types.contains(&tp)
+                || !seen_ov_types.insert(tp.clone())
+            {
+                continue;
+            }
+            if let Some(ref ff) = norm_file_filter
+                && !file.as_deref().is_some_and(|f| f.contains(ff.as_str()))
+            {
+                continue;
+            }
+            let value = compact_var_override_value(cv.as_deref(), re.as_deref());
+            override_rows.push(RefOut {
+                symbol: target.member.clone(),
+                kind: "var".to_owned(),
+                file: file.unwrap_or_default(),
+                line: line.unwrap_or(0),
+                from_owner: Some(tp),
+                from_proc: None,
+                tier: Some("override"),
+                value,
+            });
+        }
+    }
+
+    let mut hierarchy_rows: Vec<RefOut> = Vec::new();
+    let mut co_ref_proc_rows: Vec<RefOut> = Vec::new();
+    let mut co_ref_file_rows: Vec<RefOut> = Vec::new();
+    let mut other_rows: Vec<RefOut> = Vec::new();
+
+    for (mut r, file_id) in raw_rows {
+        let in_hierarchy = r.from_owner.as_deref().is_some_and(|o| {
+            !o.is_empty() && (subtree_types.contains(o) || target.hierarchy_ancestors.contains(o))
+        });
+        if in_hierarchy {
+            r.tier = Some("hierarchy");
+            hierarchy_rows.push(r);
+            continue;
+        }
+        let in_co_ref_proc = r
+            .from_proc
+            .as_deref()
+            .is_some_and(|p| co_ref_procs.contains(&(r.from_owner.clone(), p.to_owned())));
+        if in_co_ref_proc {
+            r.tier = Some("co_ref");
+            co_ref_proc_rows.push(r);
+        } else if co_ref_files.contains(&file_id) {
+            r.tier = Some("co_ref");
+            co_ref_file_rows.push(r);
+        } else {
+            r.tier = Some("other");
+            other_rows.push(r);
+        }
+    }
+    co_ref_proc_rows.append(&mut co_ref_file_rows);
+    let co_ref_rows = co_ref_proc_rows;
+
+    let h_count = hierarchy_rows.len();
+    let ov_count = override_rows.len();
+    let c_count = co_ref_rows.len();
+    let o_count = other_rows.len();
+    let total_items = h_count + ov_count + c_count + o_count;
+
+    if opts.json {
+        let mut all = Vec::with_capacity(total_items);
+        all.extend(hierarchy_rows);
+        all.extend(override_rows);
+        all.extend(co_ref_rows);
+        all.extend(other_rows);
+        return pack_json_items(all, opts.max_tokens);
+    }
+
+    if total_items == 0 {
+        return Ok(format!(
+            "no refs found for '{sym}' (checked bare {kind_label} '{}')\n",
+            target.member
+        ));
+    }
+
     let mut budget = TokenBudget::new(opts.max_tokens);
-    budget.set_total(total_refs);
-    for r in rows {
-        let loc = format!("[{}:{}]", r.file, r.line);
-        let line = match (&r.from_owner, &r.from_proc) {
-            (Some(o), Some(p)) if !o.is_empty() => format!("{o}/{p}  {loc}\n"),
-            (_, Some(p)) => format!("{p}  {loc}\n"),
-            (Some(o), None) if !o.is_empty() => format!("{o}  {loc}\n"),
-            _ => format!("{loc}\n"),
+    budget.set_total(total_items);
+    let ov_suffix = if ov_count > 0 {
+        format!("; overrides: {ov_count}")
+    } else {
+        String::new()
+    };
+    budget.push_header(&format!(
+        "[resolved {sym} -> {kind_label} '{}' (hierarchy: {h_count}, co-ref: {c_count}, other: {o_count}{ov_suffix})]\n",
+        target.member
+    ));
+
+    let format_override_line = |r: &RefOut| -> String {
+        let tp = r.from_owner.as_deref().unwrap_or("");
+        let loc = if r.file.is_empty() {
+            String::new()
+        } else if r.line > 0 {
+            format!("  [{}:{}]", r.file, r.line)
+        } else {
+            format!("  [{}]", r.file)
         };
-        if !budget.try_push_item(&line) {
+        match &r.value {
+            Some(v) => format!("{tp}  {} = {v}{loc}\n", r.symbol),
+            None => format!("{tp}  {}{loc}\n", r.symbol),
+        }
+    };
+
+    let sections: [(&str, Vec<RefOut>, bool); 4] = [
+        ("[hierarchy]\n", hierarchy_rows, false),
+        ("[overrides]\n", override_rows, true),
+        ("[co-ref]\n", co_ref_rows, false),
+        ("[other]\n", other_rows, false),
+    ];
+
+    let mut stopped = false;
+    for (header, items, is_override) in sections {
+        if items.is_empty() {
+            continue;
+        }
+        let mut emitted_header = false;
+        for item in &items {
+            let line = if is_override {
+                format_override_line(item)
+            } else {
+                format_ref_line(item)
+            };
+            let block = if !emitted_header {
+                emitted_header = true;
+                format!("{header}{line}")
+            } else {
+                line
+            };
+            if !budget.try_push_item(&block) {
+                stopped = true;
+                break;
+            }
+        }
+        if stopped {
             break;
         }
     }
-    Ok(budget.finish("narrow with --kind type|proc|macro|var or --file <substr>"))
+
+    Ok(budget.finish("narrow with --file <substr> or increase --max-tokens"))
 }
 
 pub fn cmd_children(
@@ -4810,6 +5340,253 @@ mod tests {
             out.contains("/datum/holder/tick  [code/holder.dm:3]"),
             "expected only member/static usage on line 3 in holder.dm:\n{out}"
         );
+    }
+
+    #[test]
+    fn refs_resolves_qualified_member_paths_with_tiers_overrides_and_zero_drops() {
+        let (dir, _db, conn) = build_fixture(
+            "qualified_refs",
+            &[
+                (
+                    "code/organ.dm",
+                    indoc! {r#"
+                        /datum/organ
+                            var/base_timer = 10
+                        /datum/organ/proc/parent_tick()
+                            return base_timer
+                        /datum/organ/zombie
+                            var/revive_time = 100
+                        /datum/organ/zombie/proc/check_revive()
+                            return revive_time
+                        /datum/organ/zombie/fast
+                            revive_time = 25
+                    "#},
+                ),
+                (
+                    "code/coref.dm",
+                    indoc! {r#"
+                        /datum/handler/proc/inspect(datum/organ/zombie/Z)
+                            var/t = /datum/organ/zombie
+                            return Z.revive_time + (t ? 1 : 0)
+                    "#},
+                ),
+                (
+                    "code/other.dm",
+                    indoc! {r#"
+                        /datum/unrelated
+                            var/revive_time = 999
+                            var/base_timer = 55
+                        /datum/unrelated/proc/do_stuff()
+                            return revive_time + base_timer
+                    "#},
+                ),
+                (
+                    "code/globals.dm",
+                    indoc! {r#"
+                        var/global_flag = 1
+                        /proc/global_helper()
+                            return global_flag
+                        /datum/caller/proc/run()
+                            return global_helper() + global_flag
+                        /datum/hybrid
+                            var/shared = 1
+                        /datum/hybrid/proc/shared()
+                            return 2
+                        /datum/hybrid/proc/use_both()
+                            return shared + shared()
+                        /datum/hybrid/verb/do_verb()
+                            return 3
+                        /datum/hybrid/proc/call_verb()
+                            return do_verb()
+                    "#},
+                ),
+            ],
+        );
+        let opts = QueryOpts {
+            root: dir.path(),
+            json: false,
+            max_tokens: 4000,
+            fold_macros: &[],
+        };
+        let jopts = QueryOpts {
+            root: dir.path(),
+            json: true,
+            max_tokens: 4000,
+            fold_macros: &[],
+        };
+
+        // 1. /type/var, /type.var, /type/var/name all resolve to tiered refs + subtype override.
+        for sym in [
+            "/datum/organ/zombie/revive_time",
+            "/datum/organ/zombie.revive_time",
+            "/datum/organ/zombie/var/revive_time",
+        ] {
+            let out = cmd_refs(&conn, &opts, sym, None, None).unwrap();
+            assert!(
+                out.contains(&format!("[resolved {sym} -> var 'revive_time'")),
+                "missing resolved header for {sym}:\n{out}"
+            );
+            assert!(
+                out.contains("hierarchy: 1, co-ref: 1, other: 1; overrides: 1"),
+                "{out}"
+            );
+            let h_pos = out.find("[hierarchy]").unwrap();
+            let ov_pos = out.find("[overrides]").unwrap();
+            let c_pos = out.find("[co-ref]").unwrap();
+            let o_pos = out.find("[other]").unwrap();
+            assert!(h_pos < ov_pos && ov_pos < c_pos && c_pos < o_pos, "{out}");
+            assert!(
+                out.contains("/datum/organ/zombie/check_revive  [code/organ.dm:8]"),
+                "{out}"
+            );
+            assert!(
+                out.contains("/datum/organ/zombie/fast  revive_time = 25  [code/organ.dm:10]"),
+                "{out}"
+            );
+            assert!(
+                out.contains("/datum/handler/inspect  [code/coref.dm:3]"),
+                "{out}"
+            );
+            assert!(
+                out.contains("/datum/unrelated/do_stuff  [code/other.dm:5]"),
+                "{out}"
+            );
+        }
+
+        // 2. Inherited var puts parent's proc ref in [hierarchy] and unrelated ref in [other].
+        let inh = cmd_refs(&conn, &opts, "/datum/organ/zombie/base_timer", None, None).unwrap();
+        assert!(inh.contains("hierarchy: 1, co-ref: 0, other: 1"), "{inh}");
+        let h_pos = inh.find("[hierarchy]").unwrap();
+        let o_pos = inh.find("[other]").unwrap();
+        assert!(h_pos < o_pos, "{inh}");
+        assert!(
+            inh.contains("/datum/organ/parent_tick  [code/organ.dm:4]"),
+            "{inh}"
+        );
+        assert!(
+            inh.contains("/datum/unrelated/do_stuff  [code/other.dm:5]"),
+            "{inh}"
+        );
+
+        // 3. Qualified proc/verb and global paths.
+        let proc_out = cmd_refs(&conn, &opts, "/datum/hybrid/verb/do_verb", None, None).unwrap();
+        assert!(proc_out.contains("-> proc 'do_verb'"), "{proc_out}");
+        assert!(
+            proc_out.contains("/datum/hybrid/call_verb  [code/globals.dm:15]"),
+            "{proc_out}"
+        );
+
+        let both_out = cmd_refs(&conn, &opts, "/datum/hybrid/shared", None, None).unwrap();
+        assert!(both_out.contains("-> var/proc 'shared'"), "{both_out}");
+        assert!(both_out.contains("(var)"), "{both_out}");
+        assert!(both_out.contains("(proc)"), "{both_out}");
+
+        let gproc_out = cmd_refs(&conn, &opts, "/proc/global_helper", None, None).unwrap();
+        assert!(
+            gproc_out.contains("-> global proc 'global_helper'"),
+            "{gproc_out}"
+        );
+        assert!(
+            gproc_out.contains("/datum/caller/run  [code/globals.dm:5]"),
+            "{gproc_out}"
+        );
+
+        let gvar_out = cmd_refs(&conn, &opts, "/var/global_flag", None, None).unwrap();
+        assert!(
+            gvar_out.contains("-> global var 'global_flag'"),
+            "{gvar_out}"
+        );
+        assert!(
+            gvar_out.contains("global_helper  [code/globals.dm:3]"),
+            "{gvar_out}"
+        );
+        assert!(
+            gvar_out.contains("/datum/caller/run  [code/globals.dm:5]"),
+            "{gvar_out}"
+        );
+
+        // 4. Real type path stays exact lookup (not split into parent + member).
+        let exact_type = cmd_refs(&conn, &opts, "/datum/organ/zombie", None, None).unwrap();
+        assert!(!exact_type.contains("[resolved"), "{exact_type}");
+        assert!(
+            exact_type.contains("/datum/handler/inspect  [code/coref.dm:2]"),
+            "{exact_type}"
+        );
+
+        // 5. Nonexistent member still returns no refs found.
+        let missing =
+            cmd_refs(&conn, &opts, "/datum/organ/zombie/no_such_var", None, None).unwrap();
+        assert!(
+            missing.contains("no refs found for '/datum/organ/zombie/no_such_var'"),
+            "{missing}"
+        );
+
+        // 6. --file filter applies to both refs and overrides.
+        let filtered = cmd_refs(
+            &conn,
+            &opts,
+            "/datum/organ/zombie/revive_time",
+            None,
+            Some("organ.dm"),
+        )
+        .unwrap();
+        assert!(
+            filtered.contains("hierarchy: 1, co-ref: 0, other: 0; overrides: 1"),
+            "{filtered}"
+        );
+        let filtered_other = cmd_refs(
+            &conn,
+            &opts,
+            "/datum/organ/zombie/revive_time",
+            None,
+            Some("other.dm"),
+        )
+        .unwrap();
+        assert!(
+            filtered_other.contains("hierarchy: 0, co-ref: 0, other: 1"),
+            "{filtered_other}"
+        );
+        assert!(!filtered_other.contains("[overrides]"), "{filtered_other}");
+
+        // 7. --json includes tier/value for qualified lookups and omits tier for exact lookups.
+        let qjson: serde_json::Value = serde_json::from_str(
+            &cmd_refs(&conn, &jopts, "/datum/organ/zombie/revive_time", None, None).unwrap(),
+        )
+        .unwrap();
+        let tiers: Vec<&str> = qjson["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["tier"].as_str().unwrap())
+            .collect();
+        assert_eq!(tiers, vec!["hierarchy", "override", "co_ref", "other"]);
+        assert_eq!(qjson["items"][1]["value"].as_str(), Some("25"));
+
+        let ejson: serde_json::Value = serde_json::from_str(
+            &cmd_refs(&conn, &jopts, "/datum/organ/zombie", None, None).unwrap(),
+        )
+        .unwrap();
+        assert!(ejson["items"][0].get("tier").is_none());
+
+        // 8. --max-tokens truncation preserves high-priority items ahead of [other].
+        let tiny_opts = QueryOpts {
+            root: dir.path(),
+            json: false,
+            max_tokens: 45,
+            fold_macros: &[],
+        };
+        let trunc = cmd_refs(
+            &conn,
+            &tiny_opts,
+            "/datum/organ/zombie/revive_time",
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(trunc.contains("[hierarchy]"), "{trunc}");
+        assert!(trunc.contains("[truncated:"), "{trunc}");
+        assert!(trunc.contains("/4 shown"), "{trunc}");
+        assert!(!trunc.contains("[other]"), "{trunc}");
     }
 
     #[test]

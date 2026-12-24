@@ -179,8 +179,11 @@ pub enum Command {
 
     /// Find references to a type path, proc, macro/signal, or member var
     ///
-    /// Supports type paths, proc calls, macros/signals (COMSIG_*), and member var reads/writes
-    /// inside procs (with --kind var, automatically filters out type declarations and local vars).
+    /// Supports exact lookups for type paths, bare proc names, macros/signals (COMSIG_*),
+    /// and member vars (with --kind var, automatically filters out type declarations and local vars).
+    /// Qualified member paths (/type/var, /type.var, /type/proc/name, /type/verb/name, /type/var/name,
+    /// /proc/name, /var/name) automatically resolve to bare-name references ranked by relevance
+    /// (hierarchy, co-ref, other) and include subtype var overrides.
     Refs {
         /// Symbol name or type path
         symbol: String,
