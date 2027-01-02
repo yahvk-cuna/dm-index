@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2027-01-02
+
 ### Added
 - Subtree wildcard (`/*`) targeting and `--var <name,...>` filtering in `type` (e.g. `dm-index type '/datum/species/*' --inherited --no-procs --var id,reagent_flags`), with deduplicated results and cached ancestor lookups.
 - Wildcard (`*`) pattern matching (e.g. `dm-index macro 'TRAIT_*'`) and static scalar expression evaluation (`eval_value` in `--json`, `(= ...)` in text when non-trivial) in `macro` for object-like `#define` macros.
@@ -50,6 +52,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Emit `/verb/` for verb parents in `parent_def`.
 - Bump MSRV to 1.91 and use `str::floor_char_boundary` for UTF-8 safe slicing.
 
-[Unreleased]: https://github.com/yahvk-cuna/dm-index/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/yahvk-cuna/dm-index/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/yahvk-cuna/dm-index/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/yahvk-cuna/dm-index/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/yahvk-cuna/dm-index/releases/tag/v0.1.0
