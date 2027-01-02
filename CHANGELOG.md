@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2027-01-02
+
 ### Added
 - `dm-index schema [COMMAND]` subcommand to print `--json` output schemas for every command (`index`, `status`, `find`, `file`, `type`, `proc`, `macro`, `get`, `refs`, `children`, `sql`, `sql-schema`, `cache-ls`, `cache-prune`, `cache-clear`), or all commands when `COMMAND` is omitted. Emits a compact TypeScript-style schema rendered from the `schemars` IR by default, and standard JSON Schema (Draft 2020-12) with `--json`.
 
@@ -55,7 +57,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Emit `/verb/` for verb parents in `parent_def`.
 - Bump MSRV to 1.91 and use `str::floor_char_boundary` for UTF-8 safe slicing.
 
-[Unreleased]: https://github.com/yahvk-cuna/dm-index/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/yahvk-cuna/dm-index/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/yahvk-cuna/dm-index/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/yahvk-cuna/dm-index/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/yahvk-cuna/dm-index/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/yahvk-cuna/dm-index/releases/tag/v0.1.0
