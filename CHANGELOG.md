@@ -7,9 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Subtree wildcard (`/*`) targeting and `--var <name,...>` filtering in `type` (e.g. `dm-index type '/datum/species/*' --inherited --no-procs --var id,reagent_flags`), with deduplicated results and cached ancestor lookups.
+- Wildcard (`*`) pattern matching (e.g. `dm-index macro 'TRAIT_*'`) and static scalar expression evaluation (`eval_value` in `--json`, `(= ...)` in text when non-trivial) in `macro` for object-like `#define` macros.
+- `--snippet` (alias `--code`) flag in `refs` to attach the trimmed source line (joining unclosed multi-line call expressions) at each reference site.
+
 ### Changed
 - Shard default cache files by the 12-character git `HEAD` commit prefix (`<repo>-<hash>-<head12>.sqlite`, falling back to `<repo>-<hash>.sqlite` outside git) so switching between indexed branches/commits reuses existing caches without rebuilding.
 - Automatically evict the least-recently-accessed default cache files beyond 3 entries per `(root, dme)` pair on index build; update cache `mtime` on cache hits (best-effort) so LRU tracking works even on `relatime`/`noatime` filesystems.
+
+### Fixed
+- Raised `type_vars.raw_expr` extraction caps from 20 lines / 512 bytes to 200 lines / 4096 bytes with an explicit `...` suffix when truncated, and bumped `SCHEMA_VERSION` to `4` so cached indexes rebuild automatically.
 
 ## [0.2.0] - 2026-12-24
 

@@ -10,7 +10,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::Serialize;
 use xxhash_rust::xxh3::xxh3_64;
 
-pub const SCHEMA_VERSION: &str = "3";
+pub const SCHEMA_VERSION: &str = "4";
 
 /// Maximum number of per-commit default cache files kept per `(root, dme)` pair.
 pub const DEFAULT_MAX_CACHES_PER_REPO: usize = 3;

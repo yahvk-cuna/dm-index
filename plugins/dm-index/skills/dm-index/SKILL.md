@@ -31,11 +31,11 @@ Run `dm-index --help` or `dm-index <cmd> --help` when you need:
 ## Core Commands
 
 - `find <query> [--kind type|proc|macro|var] [--file <SUBSTR>] [--limit N]` — Fuzzy/FTS5 search across types, procs, macros, and top-level global vars (default `--limit 30`).
-- `type <targets...> [--inherited] [--no-vars] [--no-procs]` — Type inheritance, own merged vars, and overridden procs. Accepts one or more full paths or short names.
+- `type <targets...> [--inherited] [--var <NAMES>] [--no-vars] [--no-procs]` — Type inheritance, own merged vars, and overridden procs. Accepts one or more full paths, subtree wildcards (`/datum/reagent/medicine/*`), or short names. `--var` keeps only the specified var names (exact match; comma-separated or repeatable).
 - `proc <targets...> [--owner <FILTER>] [--file <SUBSTR>] [--code] [--with-parents] [--macros smart|all|none] [--keep-comments]` — Proc overrides and source slicing. Accepts bare names or qualified paths (`/type/proc/name` or `/type/name`); multiple targets per call. `--code` strips comments, folds `--fold-macro`, and appends deduplicated `[macros]` (smart-filtered) and `[vars]` footers. `--with-parents` implies `--code` and expands `..()`. `--owner` supports `/exact`, `/subtree/*`, or substring.
 - `get <symbols...>` — Unified exact lookup for `IDENT.member`, `/type.member`, bare macros, global vars, `/type`, or `/type/proc/name`.
-- `macro <names...> [--depth N]` — Batch `#define` lookup with nested `[macros]` and `[vars]` expansion (default `--depth 4`).
-- `refs <symbol> [--kind type|proc|macro|var] [--file <SUBSTR>]` — Find references to a type, proc, macro/signal (`COMSIG_*`), or member var. Exact matches use full paths for types (`/type/path`) and bare names for `proc`/`var`; qualified member paths (`/type/var`, `/type.var`, `/type/proc/name`, `/type/var/name`, `/proc/name`, `/var/name`) automatically resolve to bare-name references ranked by relevance (`hierarchy` / `co-ref` / `other`) plus subtype `var` overrides. Narrow with `--kind` / `--file`.
+- `macro <names...> [--depth N]` — Batch `#define` lookup (supports `*` wildcards like `TRAIT_*`) with static scalar `eval_value` (in `--json`; `(= ...)` in text when non-trivial) and nested `[macros]` / `[vars]` expansion (default `--depth 4`).
+- `refs <symbol> [--kind type|proc|macro|var] [--file <SUBSTR>] [--snippet]` — Find references to a type, proc, macro/signal (`COMSIG_*`), or member var (`--snippet` / `--code` appends the call-site line or multi-line call expression). Exact matches use full paths for types (`/type/path`) and bare names for `proc`/`var`; qualified member paths (`/type/var`, `/type.var`, `/type/proc/name`, `/type/var/name`, `/proc/name`, `/var/name`) automatically resolve to bare-name references ranked by relevance (`hierarchy` / `co-ref` / `other`) plus subtype `var` overrides. Narrow with `--kind` / `--file`.
 - `children <type_path> [--depth N]` — List subtypes in DFS order.
 - `file <path>` — Single-file outline of macros, types, and procs with line ranges.
 - `status` / `index [--force]` / `cache <ls|prune|clear>` / `sql [query] [--schema]` — Index diagnostics, cache cleanup, and read-only SQL queries (run `<cmd> --help` for details).
@@ -62,6 +62,9 @@ dm-index proc /datum/reagent/on_mob_add /datum/reagent/compute_metabolization --
 
 # Survey overrides across a subtree (no --code)
 dm-index proc on_mob_life --owner /datum/reagent/medicine/*
+
+# Extract specific inherited/overridden vars across a whole subtree
+dm-index type '/datum/reagent/medicine/*' --inherited --no-procs --var metabolization_rate,overdose_threshold
 
 # Resolve unfamiliar globals, macros, or signals in batch
 dm-index get SSmobs.wait REM

@@ -13,8 +13,9 @@ use crate::cli::{MacroMode, RefKind, SymbolKind};
 use crate::db::{get_meta, git_head_commit, git_is_dirty, is_index_stale, normalize_rel_path};
 use crate::format::{TokenBudget, estimate_tokens};
 use crate::slicer::{
-    expand_unclosed_call_end_line, extract_candidate_dotted_vars, extract_candidate_macro_idents,
-    hash_proc_code, is_bitmask_macro_body, is_pure_string_macro_body, slice_proc_code,
+    MacroEvalValue, eval_macro_expr, expand_unclosed_call_end_line, extract_candidate_dotted_vars,
+    extract_candidate_macro_idents, extract_ref_snippet_from_source, hash_proc_code,
+    is_bitmask_macro_body, is_pure_string_macro_body, slice_proc_code,
 };
 
 pub struct QueryOpts<'a> {
@@ -1000,20 +1001,56 @@ struct TypeReport {
     procs: Vec<TypeProcSummary>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn cmd_type(
     conn: &Connection,
     opts: &QueryOpts,
     targets: &[String],
     inherited: bool,
     include_root: bool,
+    var_filter: &[String],
     no_vars: bool,
     no_procs: bool,
 ) -> Result<String> {
+    let var_filter_set: Option<HashSet<&str>> = {
+        let items: HashSet<&str> = var_filter
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if items.is_empty() { None } else { Some(items) }
+    };
+
     let mut reports = Vec::new();
     let mut disambig: Vec<AmbiguousEntry> = Vec::new();
     let mut missing: Vec<String> = Vec::new();
+    let mut seen_paths: HashSet<String> = HashSet::new();
+    let mut resolved_paths: Vec<String> = Vec::new();
 
+    let mut subtree_stmt = conn.prepare(
+        "SELECT path FROM types WHERE path = ?1 OR path LIKE ?2 ESCAPE '\\' ORDER BY path",
+    )?;
     for t in targets {
+        let trimmed = t.trim();
+        if let Some(prefix) = trimmed.strip_suffix("/*")
+            && prefix.starts_with('/')
+        {
+            let norm_prefix = prefix.trim_end_matches('/');
+            let like_pat = format!("{}/%", escape_like(norm_prefix));
+            let matches: Vec<String> = subtree_stmt
+                .query_map(params![norm_prefix, like_pat], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            if matches.is_empty() {
+                missing.push(t.clone());
+            } else {
+                for p in matches {
+                    if seen_paths.insert(p.clone()) {
+                        resolved_paths.push(p);
+                    }
+                }
+            }
+            continue;
+        }
         let matches = resolve_type_paths(conn, t)?;
         if matches.is_empty() {
             missing.push(t.clone());
@@ -1026,45 +1063,68 @@ pub fn cmd_type(
             });
             continue;
         }
-        let path = matches.into_iter().next().unwrap();
+        let p = matches.into_iter().next().unwrap();
+        if seen_paths.insert(p.clone()) {
+            resolved_paths.push(p);
+        }
+    }
 
+    // Prepare statements once and cache per-type parent & own vars for batch wildcard queries.
+    let mut parent_stmt = conn.prepare("SELECT parent_path FROM types WHERE path = ?1")?;
+    let mut def_stmt = conn.prepare(
+        "SELECT f.rel_path || ':' || t.line FROM types t JOIN files f ON t.file_id = f.id WHERE t.path = ?1",
+    )?;
+    let mut ov_stmt = conn.prepare(
+        "SELECT f.rel_path, MIN(src.lo) as first_lo FROM (
+            SELECT file_id, 0 AS lo FROM types WHERE path = ?1 AND file_id IS NOT NULL
+            UNION ALL
+            SELECT file_id, load_order AS lo FROM type_vars WHERE type_path = ?1 AND file_id IS NOT NULL
+            UNION ALL
+            SELECT decl_file_id AS file_id, 0 AS lo FROM type_vars WHERE type_path = ?1 AND decl_file_id IS NOT NULL AND (file_id IS NULL OR decl_file_id != file_id)
+            UNION ALL
+            SELECT file_id, load_order AS lo FROM procs WHERE owner_path = ?1
+         ) src JOIN files f ON src.file_id = f.id
+         GROUP BY f.rel_path
+         ORDER BY first_lo, f.load_order",
+    )?;
+    let mut stmt_v = conn.prepare(
+        "SELECT v.name, v.var_type, v.const_value, v.raw_expr, f.rel_path, v.line, v.is_decl
+         FROM type_vars v LEFT JOIN files f ON v.file_id = f.id
+         WHERE v.type_path = ?1
+         ORDER BY v.load_order, v.id",
+    )?;
+    let mut stmt_p = conn.prepare(
+        "SELECT p.name, p.is_verb, p.params, f.rel_path, p.line_start, p.line_end
+         FROM procs p JOIN files f ON p.file_id = f.id
+         WHERE p.owner_path = ?1
+         ORDER BY p.override_index, p.load_order",
+    )?;
+    let mut parent_cache: HashMap<String, Option<String>> = HashMap::new();
+    let mut own_vars_cache: HashMap<String, Vec<VarEntry>> = HashMap::new();
+
+    for path in resolved_paths {
         // Collect ancestor chain [root-most ... self].
         let mut chain = Vec::new();
         let mut cur: Option<String> = Some(path.clone());
         while let Some(c) = cur {
-            let parent: Option<String> = conn
-                .query_row("SELECT parent_path FROM types WHERE path = ?1", [&c], |r| {
-                    r.get(0)
-                })
-                .optional()?
-                .flatten();
+            let parent = if let Some(cached) = parent_cache.get(&c) {
+                cached.clone()
+            } else {
+                let fetched = parent_stmt
+                    .query_row([&c], |r| r.get::<_, Option<String>>(0))
+                    .optional()?
+                    .flatten();
+                parent_cache.insert(c.clone(), fetched.clone());
+                fetched
+            };
             chain.push(c);
             cur = parent;
         }
         chain.reverse();
 
-        let defined_at: Option<String> = conn
-            .query_row(
-                "SELECT f.rel_path || ':' || t.line FROM types t JOIN files f ON t.file_id = f.id WHERE t.path = ?1",
-                [&path],
-                |r| r.get(0),
-            )
-            .optional()?;
+        let defined_at: Option<String> = def_stmt.query_row([&path], |r| r.get(0)).optional()?;
 
         // Files touching this type (definition + var declarations/overrides + procs) ordered by load_order.
-        let mut ov_stmt = conn.prepare(
-            "SELECT f.rel_path, MIN(src.lo) as first_lo FROM (
-                SELECT file_id, 0 AS lo FROM types WHERE path = ?1 AND file_id IS NOT NULL
-                UNION ALL
-                SELECT file_id, load_order AS lo FROM type_vars WHERE type_path = ?1 AND file_id IS NOT NULL
-                UNION ALL
-                SELECT decl_file_id AS file_id, 0 AS lo FROM type_vars WHERE type_path = ?1 AND decl_file_id IS NOT NULL AND (file_id IS NULL OR decl_file_id != file_id)
-                UNION ALL
-                SELECT file_id, load_order AS lo FROM procs WHERE owner_path = ?1
-             ) src JOIN files f ON src.file_id = f.id
-             GROUP BY f.rel_path
-             ORDER BY first_lo, f.load_order",
-        )?;
         let override_files: Vec<String> = ov_stmt
             .query_map([&path], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
@@ -1085,40 +1145,39 @@ pub fn cmd_type(
 
         let mut vars_map: BTreeMap<String, VarEntry> = BTreeMap::new();
         if !no_vars {
-            let mut stmt_v = conn.prepare(
-                "SELECT v.name, v.var_type, v.const_value, v.raw_expr, f.rel_path, v.line, v.is_decl
-                 FROM type_vars v LEFT JOIN files f ON v.file_id = f.id
-                 WHERE v.type_path = ?1
-                 ORDER BY v.load_order, v.id",
-            )?;
             for sp in &scope_paths {
-                let iter = stmt_v.query_map([sp], |r| {
-                    Ok(VarEntry {
-                        name: r.get(0)?,
-                        owner: sp.clone(),
-                        var_type: r.get(1)?,
-                        const_value: r.get(2)?,
-                        raw_expr: r.get(3)?,
-                        file: r.get(4)?,
-                        line: r.get(5)?,
-                        is_decl: r.get::<_, i64>(6)? != 0,
-                    })
-                })?;
-                for v in iter {
-                    let entry = v?;
-                    vars_map.insert(entry.name.clone(), entry);
+                let own_vars = if let Some(cached) = own_vars_cache.get(sp) {
+                    cached
+                } else {
+                    let loaded: Vec<VarEntry> = stmt_v
+                        .query_map([sp], |r| {
+                            Ok(VarEntry {
+                                name: r.get(0)?,
+                                owner: sp.clone(),
+                                var_type: r.get(1)?,
+                                const_value: r.get(2)?,
+                                raw_expr: r.get(3)?,
+                                file: r.get(4)?,
+                                line: r.get(5)?,
+                                is_decl: r.get::<_, i64>(6)? != 0,
+                            })
+                        })?
+                        .collect::<rusqlite::Result<_>>()?;
+                    own_vars_cache.entry(sp.clone()).or_insert(loaded)
+                };
+                for entry in own_vars {
+                    if var_filter_set
+                        .as_ref()
+                        .is_none_or(|set| set.contains(entry.name.as_str()))
+                    {
+                        vars_map.insert(entry.name.clone(), entry.clone());
+                    }
                 }
             }
         }
 
         let mut procs_map: BTreeMap<String, TypeProcSummary> = BTreeMap::new();
         if !no_procs {
-            let mut stmt_p = conn.prepare(
-                "SELECT p.name, p.is_verb, p.params, f.rel_path, p.line_start, p.line_end
-                 FROM procs p JOIN files f ON p.file_id = f.id
-                 WHERE p.owner_path = ?1
-                 ORDER BY p.override_index, p.load_order",
-            )?;
             for sp in &scope_paths {
                 let iter = stmt_p.query_map([sp], |r| {
                     Ok((
@@ -2459,6 +2518,8 @@ pub fn cmd_macro(
         name: String,
         params: Option<String>,
         body: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        eval_value: Option<MacroEvalValue>,
         file: Option<String>,
         line: Option<i64>,
     }
@@ -2479,28 +2540,92 @@ pub fn cmd_macro(
 
     let mut out = Vec::new();
     let mut missing = Vec::new();
-    let mut stmt = conn.prepare(
-        "SELECT m.name, m.params, m.body, f.rel_path, m.line
+    let mut seen_ids: HashSet<i64> = HashSet::new();
+    let mut stmt_exact = conn.prepare(
+        "SELECT m.id, m.name, m.params, m.body, f.rel_path, m.line
          FROM macros m LEFT JOIN files f ON m.file_id = f.id
          WHERE m.name = ?1
          ORDER BY m.load_order",
     )?;
+    let mut stmt_like = conn.prepare(
+        "SELECT m.id, m.name, m.params, m.body, f.rel_path, m.line
+         FROM macros m LEFT JOIN files f ON m.file_id = f.id
+         WHERE m.name LIKE ?1 ESCAPE '\\'
+         ORDER BY m.name, m.load_order",
+    )?;
     for n in names {
-        let rows: Vec<MacroOut> = stmt
-            .query_map([n.trim()], |r| {
-                Ok(MacroOut {
-                    name: r.get(0)?,
-                    params: r.get(1)?,
-                    body: r.get(2)?,
-                    file: r.get(3)?,
-                    line: r.get(4)?,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?;
+        let trimmed = n.trim();
+        let rows: Vec<(i64, MacroOut)> = if trimmed.contains('*') {
+            let pat = trimmed
+                .split('*')
+                .map(escape_like)
+                .collect::<Vec<_>>()
+                .join("%");
+            stmt_like
+                .query_map([pat], |r| {
+                    Ok((
+                        r.get(0)?,
+                        MacroOut {
+                            name: r.get(1)?,
+                            params: r.get(2)?,
+                            body: r.get(3)?,
+                            eval_value: None,
+                            file: r.get(4)?,
+                            line: r.get(5)?,
+                        },
+                    ))
+                })?
+                .collect::<rusqlite::Result<_>>()?
+        } else {
+            stmt_exact
+                .query_map([trimmed], |r| {
+                    Ok((
+                        r.get(0)?,
+                        MacroOut {
+                            name: r.get(1)?,
+                            params: r.get(2)?,
+                            body: r.get(3)?,
+                            eval_value: None,
+                            file: r.get(4)?,
+                            line: r.get(5)?,
+                        },
+                    ))
+                })?
+                .collect::<rusqlite::Result<_>>()?
+        };
         if rows.is_empty() {
             missing.push(n.clone());
         } else {
-            out.extend(rows);
+            for (id, item) in rows {
+                if seen_ids.insert(id) {
+                    out.push(item);
+                }
+            }
+        }
+    }
+
+    // Statically evaluate object-like macros with a memoized SQLite lookup.
+    if !out.is_empty() {
+        let mut stmt_lookup = conn.prepare(
+            "SELECT body FROM macros WHERE name = ?1 AND params IS NULL ORDER BY load_order DESC LIMIT 1",
+        )?;
+        let mut body_cache: HashMap<String, Option<String>> = HashMap::new();
+        let mut lookup = |macro_name: &str| -> Option<String> {
+            if let Some(cached) = body_cache.get(macro_name) {
+                return cached.clone();
+            }
+            let fetched = stmt_lookup
+                .query_row([macro_name], |r| r.get::<_, String>(0))
+                .optional()
+                .ok()
+                .flatten();
+            body_cache.insert(macro_name.to_owned(), fetched.clone());
+            fetched
+        };
+        for m in &mut out {
+            if m.params.is_none() {
+                m.eval_value = eval_macro_expr(&m.body, &mut lookup);
+            }
         }
     }
 
@@ -2631,7 +2756,18 @@ pub fn cmd_macro(
             (Some(f), Some(l)) => format!("{f}:{l}"),
             _ => "(unknown)".to_owned(),
         };
-        let line = format!("{}{p} = {}  [{loc}]\n", m.name, m.body);
+        let eval_note = match &m.eval_value {
+            Some(v) => {
+                let formatted = v.to_string();
+                if m.body.trim() == formatted {
+                    String::new()
+                } else {
+                    format!("  (= {formatted})")
+                }
+            }
+            None => String::new(),
+        };
+        let line = format!("{}{p} = {}{eval_note}  [{loc}]\n", m.name, m.body);
         if !budget.try_push_item(&line) {
             break;
         }
@@ -2835,6 +2971,7 @@ pub fn cmd_get(conn: &Connection, opts: &QueryOpts, symbols: &[String]) -> Resul
                     &[sym.to_owned()],
                     false,
                     false,
+                    &[],
                     false,
                     false,
                 )?;
@@ -3192,6 +3329,7 @@ pub fn cmd_refs(
     symbol: &str,
     kind: Option<RefKind>,
     file_filter: Option<&str>,
+    snippet: bool,
 ) -> Result<String> {
     let sym = symbol.trim();
     let norm_file_filter = file_filter.map(normalize_rel_path);
@@ -3211,7 +3349,27 @@ pub fn cmd_refs(
         tier: Option<&'static str>,
         #[serde(skip_serializing_if = "Option::is_none")]
         value: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        snippet: Option<String>,
     }
+
+    let populate_snippets = |rows: &mut [RefOut]| {
+        if !snippet {
+            return;
+        }
+        let mut file_cache: HashMap<String, Option<String>> = HashMap::new();
+        for r in rows.iter_mut() {
+            if r.line <= 0 || r.file.is_empty() {
+                continue;
+            }
+            let content = file_cache
+                .entry(r.file.clone())
+                .or_insert_with(|| fs::read_to_string(opts.root.join(&r.file)).ok());
+            if let Some(src) = content.as_deref() {
+                r.snippet = extract_ref_snippet_from_source(src, r.line as usize);
+            }
+        }
+    };
 
     let Some(target) = parse_qualified_ref_target(conn, sym, kind)? else {
         let kind_str = kind.map(RefKind::as_str);
@@ -3232,7 +3390,7 @@ pub fn cmd_refs(
         sql.push_str(" ORDER BY f.rel_path, r.line");
 
         let mut stmt = conn.prepare(&sql)?;
-        let rows: Vec<RefOut> = stmt
+        let mut rows: Vec<RefOut> = stmt
             .query_map(rusqlite::params_from_iter(bind_vals), |r| {
                 Ok(RefOut {
                     symbol: r.get(0)?,
@@ -3243,9 +3401,11 @@ pub fn cmd_refs(
                     from_proc: r.get(5)?,
                     tier: None,
                     value: None,
+                    snippet: None,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
+        populate_snippets(&mut rows);
 
         if opts.json {
             return pack_json_items(rows, opts.max_tokens);
@@ -3259,11 +3419,16 @@ pub fn cmd_refs(
         budget.set_total(total_refs);
         for r in rows {
             let loc = format!("[{}:{}]", r.file, r.line);
+            let snip = r
+                .snippet
+                .as_deref()
+                .map(|s| format!("  {s}"))
+                .unwrap_or_default();
             let line = match (&r.from_owner, &r.from_proc) {
-                (Some(o), Some(p)) if !o.is_empty() => format!("{o}/{p}  {loc}\n"),
-                (_, Some(p)) => format!("{p}  {loc}\n"),
-                (Some(o), None) if !o.is_empty() => format!("{o}  {loc}\n"),
-                _ => format!("{loc}\n"),
+                (Some(o), Some(p)) if !o.is_empty() => format!("{o}/{p}  {loc}{snip}\n"),
+                (_, Some(p)) => format!("{p}  {loc}{snip}\n"),
+                (Some(o), None) if !o.is_empty() => format!("{o}  {loc}{snip}\n"),
+                _ => format!("{loc}{snip}\n"),
             };
             if !budget.try_push_item(&line) {
                 break;
@@ -3309,6 +3474,7 @@ pub fn cmd_refs(
                     from_proc: r.get(5)?,
                     tier: None,
                     value: None,
+                    snippet: None,
                 },
                 r.get(6)?,
             ))
@@ -3322,16 +3488,22 @@ pub fn cmd_refs(
         } else {
             String::new()
         };
+        let snip = r
+            .snippet
+            .as_deref()
+            .map(|s| format!("  {s}"))
+            .unwrap_or_default();
         match (&r.from_owner, &r.from_proc) {
-            (Some(o), Some(p)) if !o.is_empty() => format!("{o}/{p}{ktag}  {loc}\n"),
-            (_, Some(p)) => format!("{p}{ktag}  {loc}\n"),
-            (Some(o), None) if !o.is_empty() => format!("{o}{ktag}  {loc}\n"),
-            _ => format!("{loc}{ktag}\n"),
+            (Some(o), Some(p)) if !o.is_empty() => format!("{o}/{p}{ktag}  {loc}{snip}\n"),
+            (_, Some(p)) => format!("{p}{ktag}  {loc}{snip}\n"),
+            (Some(o), None) if !o.is_empty() => format!("{o}{ktag}  {loc}{snip}\n"),
+            _ => format!("{loc}{ktag}{snip}\n"),
         }
     };
 
     if target.is_global {
-        let rows: Vec<RefOut> = raw_rows.into_iter().map(|(r, _)| r).collect();
+        let mut rows: Vec<RefOut> = raw_rows.into_iter().map(|(r, _)| r).collect();
+        populate_snippets(&mut rows);
         if opts.json {
             return pack_json_items(rows, opts.max_tokens);
         }
@@ -3401,6 +3573,7 @@ pub fn cmd_refs(
                 from_proc: None,
                 tier: Some("override"),
                 value,
+                snippet: None,
             });
         }
     }
@@ -3435,7 +3608,12 @@ pub fn cmd_refs(
         }
     }
     co_ref_proc_rows.append(&mut co_ref_file_rows);
-    let co_ref_rows = co_ref_proc_rows;
+    let mut co_ref_rows = co_ref_proc_rows;
+
+    populate_snippets(&mut hierarchy_rows);
+    populate_snippets(&mut override_rows);
+    populate_snippets(&mut co_ref_rows);
+    populate_snippets(&mut other_rows);
 
     let h_count = hierarchy_rows.len();
     let ov_count = override_rows.len();
@@ -3482,7 +3660,14 @@ pub fn cmd_refs(
         };
         match &r.value {
             Some(v) => format!("{tp}  {} = {v}{loc}\n", r.symbol),
-            None => format!("{tp}  {}{loc}\n", r.symbol),
+            None => {
+                let snip = r
+                    .snippet
+                    .as_deref()
+                    .map(|s| format!("  {s}"))
+                    .unwrap_or_default();
+                format!("{tp}  {}{loc}{snip}\n", r.symbol)
+            }
         }
     };
 
@@ -3879,6 +4064,7 @@ mod tests {
             &["heal".to_owned()],
             true,
             false,
+            &[],
             false,
             false,
         )
@@ -3912,10 +4098,17 @@ mod tests {
             cmd_macro(&conn, &opts, &["REM".to_owned()], MAX_NESTED_MACRO_DEPTH).unwrap();
         assert!(macro_out.contains("REM = 2.5"));
 
-        let macro_refs = cmd_refs(&conn, &opts, "REM", Some(RefKind::Macro), None).unwrap();
+        let macro_refs = cmd_refs(&conn, &opts, "REM", Some(RefKind::Macro), None, false).unwrap();
         assert!(macro_refs.contains("code/base.dm"));
-        let type_refs =
-            cmd_refs(&conn, &opts, "/datum/helper/sub", Some(RefKind::Type), None).unwrap();
+        let type_refs = cmd_refs(
+            &conn,
+            &opts,
+            "/datum/helper/sub",
+            Some(RefKind::Type),
+            None,
+            false,
+        )
+        .unwrap();
         assert!(type_refs.contains("code/base.dm"));
 
         let children_out = cmd_children(&conn, &opts, "/datum/reagent", None).unwrap();
@@ -3942,6 +4135,7 @@ mod tests {
             &["/datum/reagent/medicine/heal".to_owned()],
             false,
             false,
+            &[],
             false,
             false,
         )
@@ -3981,6 +4175,7 @@ mod tests {
             &["/datum/reagent/medicine".to_owned()],
             false,
             false,
+            &[],
             false,
             false,
         )
@@ -3996,6 +4191,7 @@ mod tests {
             &["/datum/reagent/medicine".to_owned()],
             true,
             false,
+            &[],
             false,
             false,
         )
@@ -4009,6 +4205,7 @@ mod tests {
             &["/datum/reagent/medicine".to_owned()],
             true,
             false,
+            &[],
             true,
             false,
         )
@@ -4023,6 +4220,7 @@ mod tests {
             &["/datum/reagent/medicine".to_owned()],
             true,
             false,
+            &[],
             false,
             true,
         )
@@ -4062,6 +4260,7 @@ mod tests {
             &["/datum/vtest".to_owned()],
             false,
             false,
+            &[],
             false,
             true,
         )
@@ -4078,6 +4277,7 @@ mod tests {
                 &["/datum/ov_only".to_owned()],
                 false,
                 false,
+                &[],
                 false,
                 true,
             )
@@ -4574,7 +4774,17 @@ mod tests {
             fold_macros: &[],
         };
 
-        let ty = cmd_type(&conn, &opts, &["a_b".to_owned()], false, false, true, true).unwrap();
+        let ty = cmd_type(
+            &conn,
+            &opts,
+            &["a_b".to_owned()],
+            false,
+            false,
+            &[],
+            true,
+            true,
+        )
+        .unwrap();
         let ty_json: serde_json::Value = serde_json::from_str(&ty).unwrap();
         let ty_paths: Vec<&str> = ty_json["items"]
             .as_array()
@@ -4628,6 +4838,7 @@ mod tests {
             &["/sub/item".to_owned()],
             false,
             false,
+            &[],
             true,
             true,
         )
@@ -4681,7 +4892,7 @@ mod tests {
             ("/datum/item/beta", RefKind::Type),
             ("/datum/item/gamma", RefKind::Type),
         ] {
-            let r = cmd_refs(&conn, &opts, sym, Some(kind), None).unwrap();
+            let r = cmd_refs(&conn, &opts, sym, Some(kind), None, false).unwrap();
             assert!(
                 r.contains("code/base.dm"),
                 "expected ref to {sym} ({kind:?}) in code/base.dm, got:\n{r}"
@@ -4792,6 +5003,7 @@ mod tests {
             &["/datum/many_vars".to_owned()],
             false,
             false,
+            &[],
             false,
             true,
         )
@@ -4834,6 +5046,7 @@ mod tests {
                 &["/datum/unique_ok".to_owned()],
                 false,
                 false,
+                &[],
                 true,
                 true,
             )
@@ -4853,7 +5066,7 @@ mod tests {
             )
             .unwrap(),
             cmd_macro(&conn, &jopts, &["REM".to_owned()], MAX_NESTED_MACRO_DEPTH).unwrap(),
-            cmd_refs(&conn, &jopts, "REM", None, None).unwrap(),
+            cmd_refs(&conn, &jopts, "REM", None, None, false).unwrap(),
             cmd_children(&conn, &jopts, "/datum/unique_ok", None).unwrap(),
         ];
         for (idx, out) in all_cmds.iter().enumerate() {
@@ -4874,6 +5087,7 @@ mod tests {
                     &["/no/such".to_owned()],
                     false,
                     false,
+                    &[],
                     true,
                     true,
                 )
@@ -4931,8 +5145,17 @@ mod tests {
             assert_eq!(v["missing"], serde_json::json!([target]), "{name} missing");
         }
 
-        let ty_amb =
-            cmd_type(&conn, &jopts, &["dup".to_owned()], false, false, true, true).unwrap();
+        let ty_amb = cmd_type(
+            &conn,
+            &jopts,
+            &["dup".to_owned()],
+            false,
+            false,
+            &[],
+            true,
+            true,
+        )
+        .unwrap();
         let ta: serde_json::Value = serde_json::from_str(&ty_amb).unwrap();
         assert!(!ta["ambiguous"].as_array().unwrap_or(&vec![]).is_empty());
 
@@ -4942,6 +5165,7 @@ mod tests {
             &["unique_ok".to_owned(), "dup".to_owned()],
             false,
             false,
+            &[],
             true,
             true,
         )
@@ -5059,6 +5283,7 @@ mod tests {
             &["/datum/reagent/med".to_owned()],
             true,
             false,
+            &[],
             false,
             false,
         )
@@ -5093,6 +5318,7 @@ mod tests {
             &["/datum/reagent/med".to_owned()],
             true,
             true,
+            &[],
             false,
             false,
         )
@@ -5107,6 +5333,7 @@ mod tests {
             &["/datum".to_owned()],
             true,
             false,
+            &[],
             false,
             false,
         )
@@ -5120,6 +5347,7 @@ mod tests {
             &["/datum/reagent".to_owned(), "/datum/reagent/med".to_owned()],
             false,
             false,
+            &[],
             false,
             false,
         )
@@ -5328,7 +5556,15 @@ mod tests {
             max_tokens: 4000,
             fold_macros: &[],
         };
-        let out = cmd_refs(&conn, &opts, "overdose_threshold", Some(RefKind::Var), None).unwrap();
+        let out = cmd_refs(
+            &conn,
+            &opts,
+            "overdose_threshold",
+            Some(RefKind::Var),
+            None,
+            false,
+        )
+        .unwrap();
         // Unscoped member var in on_mob_add (line 4), NOT type var decl/override (lines 2, 6).
         assert!(
             out.contains("/datum/reagent/on_mob_add  [code/reagents.dm:4]"),
@@ -5421,7 +5657,7 @@ mod tests {
             "/datum/organ/zombie.revive_time",
             "/datum/organ/zombie/var/revive_time",
         ] {
-            let out = cmd_refs(&conn, &opts, sym, None, None).unwrap();
+            let out = cmd_refs(&conn, &opts, sym, None, None, false).unwrap();
             assert!(
                 out.contains(&format!("[resolved {sym} -> var 'revive_time'")),
                 "missing resolved header for {sym}:\n{out}"
@@ -5454,7 +5690,15 @@ mod tests {
         }
 
         // 2. Inherited var puts parent's proc ref in [hierarchy] and unrelated ref in [other].
-        let inh = cmd_refs(&conn, &opts, "/datum/organ/zombie/base_timer", None, None).unwrap();
+        let inh = cmd_refs(
+            &conn,
+            &opts,
+            "/datum/organ/zombie/base_timer",
+            None,
+            None,
+            false,
+        )
+        .unwrap();
         assert!(inh.contains("hierarchy: 1, co-ref: 0, other: 1"), "{inh}");
         let h_pos = inh.find("[hierarchy]").unwrap();
         let o_pos = inh.find("[other]").unwrap();
@@ -5469,19 +5713,27 @@ mod tests {
         );
 
         // 3. Qualified proc/verb and global paths.
-        let proc_out = cmd_refs(&conn, &opts, "/datum/hybrid/verb/do_verb", None, None).unwrap();
+        let proc_out = cmd_refs(
+            &conn,
+            &opts,
+            "/datum/hybrid/verb/do_verb",
+            None,
+            None,
+            false,
+        )
+        .unwrap();
         assert!(proc_out.contains("-> proc 'do_verb'"), "{proc_out}");
         assert!(
             proc_out.contains("/datum/hybrid/call_verb  [code/globals.dm:15]"),
             "{proc_out}"
         );
 
-        let both_out = cmd_refs(&conn, &opts, "/datum/hybrid/shared", None, None).unwrap();
+        let both_out = cmd_refs(&conn, &opts, "/datum/hybrid/shared", None, None, false).unwrap();
         assert!(both_out.contains("-> var/proc 'shared'"), "{both_out}");
         assert!(both_out.contains("(var)"), "{both_out}");
         assert!(both_out.contains("(proc)"), "{both_out}");
 
-        let gproc_out = cmd_refs(&conn, &opts, "/proc/global_helper", None, None).unwrap();
+        let gproc_out = cmd_refs(&conn, &opts, "/proc/global_helper", None, None, false).unwrap();
         assert!(
             gproc_out.contains("-> global proc 'global_helper'"),
             "{gproc_out}"
@@ -5491,7 +5743,7 @@ mod tests {
             "{gproc_out}"
         );
 
-        let gvar_out = cmd_refs(&conn, &opts, "/var/global_flag", None, None).unwrap();
+        let gvar_out = cmd_refs(&conn, &opts, "/var/global_flag", None, None, false).unwrap();
         assert!(
             gvar_out.contains("-> global var 'global_flag'"),
             "{gvar_out}"
@@ -5506,7 +5758,7 @@ mod tests {
         );
 
         // 4. Real type path stays exact lookup (not split into parent + member).
-        let exact_type = cmd_refs(&conn, &opts, "/datum/organ/zombie", None, None).unwrap();
+        let exact_type = cmd_refs(&conn, &opts, "/datum/organ/zombie", None, None, false).unwrap();
         assert!(!exact_type.contains("[resolved"), "{exact_type}");
         assert!(
             exact_type.contains("/datum/handler/inspect  [code/coref.dm:2]"),
@@ -5514,8 +5766,15 @@ mod tests {
         );
 
         // 5. Nonexistent member still returns no refs found.
-        let missing =
-            cmd_refs(&conn, &opts, "/datum/organ/zombie/no_such_var", None, None).unwrap();
+        let missing = cmd_refs(
+            &conn,
+            &opts,
+            "/datum/organ/zombie/no_such_var",
+            None,
+            None,
+            false,
+        )
+        .unwrap();
         assert!(
             missing.contains("no refs found for '/datum/organ/zombie/no_such_var'"),
             "{missing}"
@@ -5528,6 +5787,7 @@ mod tests {
             "/datum/organ/zombie/revive_time",
             None,
             Some("organ.dm"),
+            false,
         )
         .unwrap();
         assert!(
@@ -5540,6 +5800,7 @@ mod tests {
             "/datum/organ/zombie/revive_time",
             None,
             Some("other.dm"),
+            false,
         )
         .unwrap();
         assert!(
@@ -5550,7 +5811,15 @@ mod tests {
 
         // 7. --json includes tier/value for qualified lookups and omits tier for exact lookups.
         let qjson: serde_json::Value = serde_json::from_str(
-            &cmd_refs(&conn, &jopts, "/datum/organ/zombie/revive_time", None, None).unwrap(),
+            &cmd_refs(
+                &conn,
+                &jopts,
+                "/datum/organ/zombie/revive_time",
+                None,
+                None,
+                false,
+            )
+            .unwrap(),
         )
         .unwrap();
         let tiers: Vec<&str> = qjson["items"]
@@ -5563,7 +5832,7 @@ mod tests {
         assert_eq!(qjson["items"][1]["value"].as_str(), Some("25"));
 
         let ejson: serde_json::Value = serde_json::from_str(
-            &cmd_refs(&conn, &jopts, "/datum/organ/zombie", None, None).unwrap(),
+            &cmd_refs(&conn, &jopts, "/datum/organ/zombie", None, None, false).unwrap(),
         )
         .unwrap();
         assert!(ejson["items"][0].get("tier").is_none());
@@ -5581,6 +5850,7 @@ mod tests {
             "/datum/organ/zombie/revive_time",
             None,
             None,
+            false,
         )
         .unwrap();
         assert!(trunc.contains("[hierarchy]"), "{trunc}");
@@ -5738,6 +6008,7 @@ mod tests {
             &["/datum/nested_widget".to_owned()],
             false,
             false,
+            &[],
             false,
             false,
         )
@@ -5756,6 +6027,7 @@ mod tests {
             &["/datum/after_only".to_owned()],
             false,
             false,
+            &[],
             false,
             false,
         )
@@ -6350,5 +6622,209 @@ mod tests {
         assert_eq!(gv["items"][0]["symbol"], "SSmobs.wait");
         assert_eq!(gv["items"][0]["const_value"], "20");
         assert_eq!(gv["missing"], serde_json::json!(["NO_SUCH"]));
+    }
+
+    #[test]
+    fn type_supports_subtree_wildcards_var_filter_and_deduplication() {
+        let (dir, _db, conn) = build_fixture(
+            "type_wildcard_var_filter",
+            &[(
+                "code/species.dm",
+                indoc! {r#"
+                    /datum/species
+                        var/id = "base"
+                        var/reagent_flags = 1
+                        var/extra = 99
+                    /datum/species/human
+                        id = "human"
+                    /datum/species/synth
+                        id = "synth"
+                        reagent_flags = 2
+                    /datum/species_other
+                        var/id = "other"
+                "#},
+            )],
+        );
+        let opts = QueryOpts {
+            root: dir.path(),
+            json: false,
+            max_tokens: 4000,
+            fold_macros: &[],
+        };
+        let jopts = QueryOpts {
+            root: dir.path(),
+            json: true,
+            max_tokens: 4000,
+            fold_macros: &[],
+        };
+
+        let out = cmd_type(
+            &conn,
+            &jopts,
+            &[
+                "/datum/species/*".to_owned(),
+                "/datum/species/human".to_owned(),
+            ],
+            true,
+            false,
+            &["id".to_owned(), "reagent_flags".to_owned()],
+            false,
+            true,
+        )
+        .unwrap();
+        let val: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let paths: Vec<&str> = val["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            paths,
+            vec![
+                "/datum/species",
+                "/datum/species/human",
+                "/datum/species/synth"
+            ]
+        );
+        for item in val["items"].as_array().unwrap() {
+            let vnames: Vec<&str> = item["vars"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v["name"].as_str().unwrap())
+                .collect();
+            assert_eq!(vnames, vec!["id", "reagent_flags"]);
+        }
+
+        let missing_out = cmd_type(
+            &conn,
+            &opts,
+            &["/datum/no_such_species/*".to_owned()],
+            false,
+            false,
+            &[],
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(missing_out.contains("type not found: /datum/no_such_species/*"));
+    }
+
+    #[test]
+    fn macro_supports_wildcards_and_static_eval_value() {
+        let (dir, _db, conn) = build_fixture(
+            "macro_wildcard_eval",
+            &[(
+                "code/defs.dm",
+                indoc! {r#"
+                    #define PROCESS_ORGANIC (1<<0)
+                    #define PROCESS_SYNTHETIC (1<<1)
+                    #define PROCESS_BOTH (PROCESS_ORGANIC | PROCESS_SYNTHETIC)
+                    #define PROCESS_FN(x) (x + 1)
+                    #define TRAIT_NOBLOOD "noblood"
+                "#},
+            )],
+        );
+        let opts = QueryOpts {
+            root: dir.path(),
+            json: false,
+            max_tokens: 4000,
+            fold_macros: &[],
+        };
+        let jopts = QueryOpts {
+            root: dir.path(),
+            json: true,
+            max_tokens: 4000,
+            fold_macros: &[],
+        };
+
+        let text = cmd_macro(&conn, &opts, &["PROCESS_*".to_owned()], 0).unwrap();
+        assert!(text.contains("(= 3)"), "expected (= 3) in:\n{text}");
+        assert!(text.contains("(= 1)"), "expected (= 1) in:\n{text}");
+
+        let jout = cmd_macro(
+            &conn,
+            &jopts,
+            &[
+                "PROCESS_*".to_owned(),
+                "TRAIT_NOBLOOD".to_owned(),
+                "PROCESS_BOTH".to_owned(),
+            ],
+            0,
+        )
+        .unwrap();
+        let val: serde_json::Value = serde_json::from_str(&jout).unwrap();
+        let items = val["items"].as_array().unwrap();
+        // Deduplicated PROCESS_BOTH
+        assert_eq!(items.len(), 5);
+        let find_item = |name: &str| items.iter().find(|i| i["name"] == name).unwrap();
+        assert_eq!(find_item("PROCESS_ORGANIC")["eval_value"], 1);
+        assert_eq!(find_item("PROCESS_SYNTHETIC")["eval_value"], 2);
+        assert_eq!(find_item("PROCESS_BOTH")["eval_value"], 3);
+        assert!(find_item("PROCESS_FN").get("eval_value").is_none());
+        assert_eq!(find_item("TRAIT_NOBLOOD")["eval_value"], "noblood");
+
+        // Plain string literal does not repeat redundant (= "noblood") in text output
+        let t_str = cmd_macro(&conn, &opts, &["TRAIT_NOBLOOD".to_owned()], 0).unwrap();
+        assert!(!t_str.contains("(="), "unexpected redundant eval:\n{t_str}");
+    }
+
+    #[test]
+    fn refs_snippet_attaches_single_and_multiline_call_sites() {
+        let (dir, _db, conn) = build_fixture(
+            "refs_snippet",
+            &[(
+                "code/tox.dm",
+                indoc! {r#"
+                    /mob/proc/adjust_tox_loss(amount, forced = FALSE)
+                        return amount
+                    /mob/proc/single_call()
+                        adjust_tox_loss(5, forced = TRUE)
+                    /mob/proc/multi_call()
+                        adjust_tox_loss(
+                            10,
+                            forced = TRUE,
+                        )
+                "#},
+            )],
+        );
+        let opts = QueryOpts {
+            root: dir.path(),
+            json: false,
+            max_tokens: 4000,
+            fold_macros: &[],
+        };
+        let jopts = QueryOpts {
+            root: dir.path(),
+            json: true,
+            max_tokens: 4000,
+            fold_macros: &[],
+        };
+
+        let text = cmd_refs(
+            &conn,
+            &opts,
+            "adjust_tox_loss",
+            Some(RefKind::Proc),
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(
+            text.contains("adjust_tox_loss(5, forced = TRUE)"),
+            "missing single-line snippet:\n{text}"
+        );
+        assert!(
+            text.contains("adjust_tox_loss(10, forced = TRUE,)"),
+            "missing multi-line snippet:\n{text}"
+        );
+
+        let jout = cmd_refs(&conn, &jopts, "/mob/proc/adjust_tox_loss", None, None, true).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&jout).unwrap();
+        let items = val["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["snippet"], "adjust_tox_loss(5, forced = TRUE)");
+        assert_eq!(items[1]["snippet"], "adjust_tox_loss(10, forced = TRUE,)");
     }
 }

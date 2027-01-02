@@ -86,9 +86,10 @@ pub enum Command {
     ///
     /// Separates own vars and procs; members in the primary definition file (def:) use
     /// [:line] shorthand while overrides and inherited members show their relative path.
-    /// Accepts full type paths (/datum/...) or short names (ambiguous names list candidates).
+    /// Accepts full type paths (/datum/...), subtree wildcards (/datum/species/*), or
+    /// short names (ambiguous names list candidates).
     Type {
-        /// One or more type paths (/datum/...) or short type names (lidocaine)
+        /// One or more type paths (/datum/...), subtree wildcards (/datum/species/*), or short type names (lidocaine)
         #[arg(required = true)]
         targets: Vec<String>,
         /// Include inherited vars and procs from parent types (skips /datum root by default)
@@ -97,6 +98,9 @@ pub enum Command {
         /// Include /datum root type members when --inherited is set
         #[arg(long)]
         include_root: bool,
+        /// Filter vars to one or more names (comma-separated or repeatable)
+        #[arg(long = "var", value_delimiter = ',')]
+        vars: Vec<String>,
         /// Omit vars section
         #[arg(long)]
         no_vars: bool,
@@ -151,11 +155,13 @@ pub enum Command {
 
     /// Look up one or more #define macros
     ///
-    /// Returns definitions, parameter lists, and file/line locations in load order.
+    /// Supports exact names and `*` wildcards (e.g. TRAIT_*). Returns definitions,
+    /// parameter lists, file/line locations in load order, and statically evaluated
+    /// scalar values (`eval_value` in --json, `(= ...)` in text when non-trivial).
     /// Nested macro dependencies are expanded under [macros] (up to --depth, 0 disables),
     /// and non-empty global field defaults referenced in macro bodies appear under [vars].
     Macro {
-        /// One or more macro names
+        /// One or more macro names or `*` wildcard patterns (e.g. TRAIT_*)
         #[arg(required = true)]
         names: Vec<String>,
         /// Maximum nesting depth for expanding referenced macros (0 = disable)
@@ -193,6 +199,9 @@ pub enum Command {
         /// Filter by file path substring
         #[arg(long)]
         file: Option<String>,
+        /// Include the source line (or multi-line call expression) at each reference site
+        #[arg(long, alias = "code")]
+        snippet: bool,
     },
 
     /// List subtype hierarchy under a type path

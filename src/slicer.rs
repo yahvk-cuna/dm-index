@@ -1,9 +1,11 @@
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::sync::OnceLock;
 
 use dm::Token;
 use dm::lexer::{Punctuation, Token};
 use dreammaker as dm;
+use serde::Serialize;
 use xxhash_rust::xxh3::xxh3_64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -697,8 +699,20 @@ pub fn is_bitmask_macro_body(body: &str) -> bool {
     has_bitwise_op && (!has_minus || has_shift)
 }
 
-fn truncate_utf8(s: &str, max_bytes: usize) -> String {
-    s[..s.floor_char_boundary(max_bytes)].to_owned()
+const MAX_VAR_RAW_EXPR_LINES: usize = 200;
+const MAX_VAR_RAW_EXPR_BYTES: usize = 4096;
+const MAX_MACRO_EVAL_DEPTH: usize = 16;
+const MAX_REF_SNIPPET_LINES: usize = 10;
+const MAX_REF_SNIPPET_BYTES: usize = 240;
+
+fn truncate_utf8_with_ellipsis(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let keep = max_bytes.saturating_sub(3);
+    let mut out = s[..s.floor_char_boundary(keep)].to_owned();
+    out.push_str("...");
+    out
 }
 
 /// Extract a compact single-line raw initializer expression for a var assignment
@@ -724,9 +738,11 @@ pub fn extract_var_raw_expr_in_lex(lex: &LexedSource, line_1based: usize) -> Opt
     let expr_start = tokens[eq_idx].end_byte;
     let mut expr_end = expr_start;
     let mut paren_depth = 0i32;
+    let mut truncated_by_lines = false;
 
     for st in &tokens[eq_idx + 1..] {
-        if st.start_line >= line_1based + 20 {
+        if st.start_line >= line_1based + MAX_VAR_RAW_EXPR_LINES {
+            truncated_by_lines = true;
             break;
         }
         match st.token {
@@ -769,9 +785,452 @@ pub fn extract_var_raw_expr_in_lex(lex: &LexedSource, line_1based: usize) -> Opt
     let final_expr = combined.trim();
     if final_expr.is_empty() {
         None
+    } else if final_expr.len() > MAX_VAR_RAW_EXPR_BYTES {
+        Some(truncate_utf8_with_ellipsis(
+            final_expr,
+            MAX_VAR_RAW_EXPR_BYTES,
+        ))
+    } else if truncated_by_lines {
+        let mut out = final_expr.to_owned();
+        if out.len() + 3 > MAX_VAR_RAW_EXPR_BYTES {
+            out = truncate_utf8_with_ellipsis(&out, MAX_VAR_RAW_EXPR_BYTES);
+        } else {
+            out.push_str("...");
+        }
+        Some(out)
     } else {
-        Some(truncate_utf8(final_expr, 512))
+        Some(final_expr.to_owned())
     }
+}
+
+/// Statically evaluated scalar value for an object-like `#define` macro.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum MacroEvalValue {
+    Int(i64),
+    Float(f64),
+    Str(String),
+}
+
+impl fmt::Display for MacroEvalValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MacroEvalValue::Int(i) => write!(f, "{i}"),
+            MacroEvalValue::Float(v) => write!(f, "{v}"),
+            MacroEvalValue::Str(s) => write!(f, "{s:?}"),
+        }
+    }
+}
+
+impl MacroEvalValue {
+    fn as_f64(&self) -> Option<f64> {
+        match self {
+            MacroEvalValue::Int(i) => Some(*i as f64),
+            MacroEvalValue::Float(v) => Some(*v),
+            MacroEvalValue::Str(_) => None,
+        }
+    }
+
+    fn is_truthy(&self) -> bool {
+        match self {
+            MacroEvalValue::Int(i) => *i != 0,
+            MacroEvalValue::Float(v) => *v != 0.0,
+            MacroEvalValue::Str(s) => !s.is_empty(),
+        }
+    }
+}
+
+struct MacroExprParser<'a, 'b, F> {
+    source: &'a str,
+    tokens: Vec<&'a SpanToken>,
+    pos: usize,
+    depth: usize,
+    visiting: &'b mut HashSet<String>,
+    lookup: &'b mut F,
+}
+
+impl<'a, 'b, F> MacroExprParser<'a, 'b, F>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    fn peek(&self) -> Option<&'a SpanToken> {
+        self.tokens.get(self.pos).copied()
+    }
+
+    fn next(&mut self) -> Option<&'a SpanToken> {
+        let tok = self.peek()?;
+        self.pos += 1;
+        Some(tok)
+    }
+
+    fn parse_bitor(&mut self) -> Option<MacroEvalValue> {
+        let mut lhs = self.parse_bitxor()?;
+        while matches!(self.peek().map(|t| &t.token), Some(Token![|])) {
+            self.next();
+            let rhs = self.parse_bitxor()?;
+            match (lhs, rhs) {
+                (MacroEvalValue::Int(a), MacroEvalValue::Int(b)) => {
+                    lhs = MacroEvalValue::Int(a | b);
+                }
+                _ => return None,
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_bitxor(&mut self) -> Option<MacroEvalValue> {
+        let mut lhs = self.parse_bitand()?;
+        while matches!(self.peek().map(|t| &t.token), Some(Token![^])) {
+            self.next();
+            let rhs = self.parse_bitand()?;
+            match (lhs, rhs) {
+                (MacroEvalValue::Int(a), MacroEvalValue::Int(b)) => {
+                    lhs = MacroEvalValue::Int(a ^ b);
+                }
+                _ => return None,
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_bitand(&mut self) -> Option<MacroEvalValue> {
+        let mut lhs = self.parse_shift()?;
+        while matches!(self.peek().map(|t| &t.token), Some(Token![&])) {
+            self.next();
+            let rhs = self.parse_shift()?;
+            match (lhs, rhs) {
+                (MacroEvalValue::Int(a), MacroEvalValue::Int(b)) => {
+                    lhs = MacroEvalValue::Int(a & b);
+                }
+                _ => return None,
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_shift(&mut self) -> Option<MacroEvalValue> {
+        let mut lhs = self.parse_add()?;
+        loop {
+            let is_shl = match self.peek().map(|t| &t.token) {
+                Some(Token![<<]) => true,
+                Some(Token![>>]) => false,
+                _ => break,
+            };
+            self.next();
+            let rhs = self.parse_add()?;
+            match (lhs, rhs) {
+                (MacroEvalValue::Int(a), MacroEvalValue::Int(b)) => {
+                    if !(0..64).contains(&b) {
+                        return None;
+                    }
+                    let val = if is_shl {
+                        a.checked_shl(b as u32)?
+                    } else {
+                        a.checked_shr(b as u32)?
+                    };
+                    lhs = MacroEvalValue::Int(val);
+                }
+                _ => return None,
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_add(&mut self) -> Option<MacroEvalValue> {
+        let mut lhs = self.parse_mul()?;
+        loop {
+            let is_add = match self.peek().map(|t| &t.token) {
+                Some(Token![+]) => true,
+                Some(Token![-]) => false,
+                _ => break,
+            };
+            self.next();
+            let rhs = self.parse_mul()?;
+            lhs = match (is_add, lhs, rhs) {
+                (true, MacroEvalValue::Int(a), MacroEvalValue::Int(b)) => {
+                    MacroEvalValue::Int(a.checked_add(b)?)
+                }
+                (false, MacroEvalValue::Int(a), MacroEvalValue::Int(b)) => {
+                    MacroEvalValue::Int(a.checked_sub(b)?)
+                }
+                (true, MacroEvalValue::Str(mut a), MacroEvalValue::Str(b)) => {
+                    a.push_str(&b);
+                    MacroEvalValue::Str(a)
+                }
+                (true, a, b) => {
+                    let v = a.as_f64()? + b.as_f64()?;
+                    if !v.is_finite() {
+                        return None;
+                    }
+                    MacroEvalValue::Float(v)
+                }
+                (false, a, b) => {
+                    let v = a.as_f64()? - b.as_f64()?;
+                    if !v.is_finite() {
+                        return None;
+                    }
+                    MacroEvalValue::Float(v)
+                }
+            };
+        }
+        Some(lhs)
+    }
+
+    fn parse_mul(&mut self) -> Option<MacroEvalValue> {
+        let mut lhs = self.parse_unary()?;
+        loop {
+            let op = match self.peek().map(|t| &t.token) {
+                Some(Token![*]) => '*',
+                Some(Token![/]) => '/',
+                Some(Token![%]) => '%',
+                _ => break,
+            };
+            self.next();
+            let rhs = self.parse_unary()?;
+            lhs = match (op, lhs, rhs) {
+                ('*', MacroEvalValue::Int(a), MacroEvalValue::Int(b)) => {
+                    MacroEvalValue::Int(a.checked_mul(b)?)
+                }
+                ('*', a, b) => {
+                    let v = a.as_f64()? * b.as_f64()?;
+                    if !v.is_finite() {
+                        return None;
+                    }
+                    MacroEvalValue::Float(v)
+                }
+                ('/', MacroEvalValue::Int(a), MacroEvalValue::Int(b)) => {
+                    if b == 0 {
+                        return None;
+                    }
+                    if a % b == 0 {
+                        MacroEvalValue::Int(a.checked_div(b)?)
+                    } else {
+                        let v = (a as f64) / (b as f64);
+                        if !v.is_finite() {
+                            return None;
+                        }
+                        MacroEvalValue::Float(v)
+                    }
+                }
+                ('/', a, b) => {
+                    let bv = b.as_f64()?;
+                    if bv == 0.0 {
+                        return None;
+                    }
+                    let v = a.as_f64()? / bv;
+                    if !v.is_finite() {
+                        return None;
+                    }
+                    MacroEvalValue::Float(v)
+                }
+                ('%', MacroEvalValue::Int(a), MacroEvalValue::Int(b)) => {
+                    if b == 0 {
+                        return None;
+                    }
+                    MacroEvalValue::Int(a.checked_rem(b)?)
+                }
+                ('%', a, b) => {
+                    let bv = b.as_f64()?;
+                    if bv == 0.0 {
+                        return None;
+                    }
+                    let v = a.as_f64()? % bv;
+                    if !v.is_finite() {
+                        return None;
+                    }
+                    MacroEvalValue::Float(v)
+                }
+                _ => return None,
+            };
+        }
+        Some(lhs)
+    }
+
+    fn parse_unary(&mut self) -> Option<MacroEvalValue> {
+        match self.peek().map(|t| &t.token) {
+            Some(Token![+]) => {
+                self.next();
+                let v = self.parse_unary()?;
+                match v {
+                    MacroEvalValue::Int(_) | MacroEvalValue::Float(_) => Some(v),
+                    MacroEvalValue::Str(_) => None,
+                }
+            }
+            Some(Token![-]) => {
+                self.next();
+                match self.parse_unary()? {
+                    MacroEvalValue::Int(i) => Some(MacroEvalValue::Int(i.checked_neg()?)),
+                    MacroEvalValue::Float(v) => Some(MacroEvalValue::Float(-v)),
+                    MacroEvalValue::Str(_) => None,
+                }
+            }
+            Some(Token![~]) => {
+                self.next();
+                match self.parse_unary()? {
+                    MacroEvalValue::Int(i) => Some(MacroEvalValue::Int(!i)),
+                    _ => None,
+                }
+            }
+            Some(Token![!]) => {
+                self.next();
+                let v = self.parse_unary()?;
+                Some(MacroEvalValue::Int(if v.is_truthy() { 0 } else { 1 }))
+            }
+            _ => self.parse_primary(),
+        }
+    }
+
+    fn parse_primary(&mut self) -> Option<MacroEvalValue> {
+        let st = self.next()?;
+        match &st.token {
+            Token::Int(i) => {
+                let raw = self.source.get(st.start_byte..st.end_byte).unwrap_or("");
+                let parsed =
+                    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+                        i64::from_str_radix(hex, 16).ok()
+                    } else {
+                        raw.parse::<i64>().ok()
+                    };
+                Some(MacroEvalValue::Int(parsed.unwrap_or(*i as i64)))
+            }
+            Token::Float(v) => {
+                let raw = self.source.get(st.start_byte..st.end_byte).unwrap_or("");
+                let val = raw.parse::<f64>().ok().unwrap_or(*v as f64);
+                if !val.is_finite() {
+                    return None;
+                }
+                Some(MacroEvalValue::Float(val))
+            }
+            Token::String(s, _) => Some(MacroEvalValue::Str(s.to_string())),
+            Token::Ident(name, _) => {
+                let name_str = name.as_str();
+                if name_str == "TRUE" {
+                    return Some(MacroEvalValue::Int(1));
+                }
+                if name_str == "FALSE" {
+                    return Some(MacroEvalValue::Int(0));
+                }
+                if self.depth >= MAX_MACRO_EVAL_DEPTH || self.visiting.contains(name_str) {
+                    return None;
+                }
+                let body = (self.lookup)(name_str)?;
+                self.visiting.insert(name_str.to_owned());
+                let val = eval_macro_expr_inner(&body, self.depth + 1, self.visiting, self.lookup);
+                self.visiting.remove(name_str);
+                val
+            }
+            Token!['('] => {
+                let val = self.parse_bitor()?;
+                if !matches!(self.next().map(|t| &t.token), Some(Token![')'])) {
+                    return None;
+                }
+                Some(val)
+            }
+            _ => None,
+        }
+    }
+}
+
+fn eval_macro_expr_inner<F>(
+    body: &str,
+    depth: usize,
+    visiting: &mut HashSet<String>,
+    lookup: &mut F,
+) -> Option<MacroEvalValue>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let raw_tokens = lex_tokens(body);
+    let tokens: Vec<&SpanToken> = raw_tokens
+        .iter()
+        .filter(|st| !is_ws_token(&st.token))
+        .collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    let mut parser = MacroExprParser {
+        source: body,
+        tokens,
+        pos: 0,
+        depth,
+        visiting,
+        lookup,
+    };
+    let val = parser.parse_bitor()?;
+    if parser.pos != parser.tokens.len() {
+        return None;
+    }
+    Some(val)
+}
+
+/// Statically evaluate a constant object-like macro body expression to an int, float, or string.
+/// Resolves nested macro identifiers through `lookup` with cycle and depth guards.
+pub fn eval_macro_expr(
+    body: &str,
+    lookup: &mut impl FnMut(&str) -> Option<String>,
+) -> Option<MacroEvalValue> {
+    let mut visiting = HashSet::new();
+    eval_macro_expr_inner(body, 0, &mut visiting, lookup)
+}
+
+/// Extract a compact single-line source snippet starting at `line_1based`.
+/// If parentheses remain open at the end of the line, joins subsequent lines (up to
+/// `MAX_REF_SNIPPET_LINES` total) until balanced. Truncates safely at `MAX_REF_SNIPPET_BYTES`.
+pub fn extract_ref_snippet_from_source(source: &str, line_1based: usize) -> Option<String> {
+    if line_1based == 0 {
+        return None;
+    }
+    let lines: Vec<&str> = source.lines().collect();
+    let start_idx = line_1based.checked_sub(1)?;
+    let first = lines.get(start_idx)?.trim();
+    if first.is_empty() {
+        return None;
+    }
+
+    let mut combined = first.to_owned();
+    let mut lines_taken = 1usize;
+
+    loop {
+        let mut depth = 0i32;
+        for st in lex_tokens(&combined) {
+            match st.token {
+                Token!['('] | Token!['['] | Token::Punct(Punctuation::SafeLBracket) => {
+                    depth += 1;
+                }
+                Token![')'] | Token![']'] => {
+                    depth = (depth - 1).max(0);
+                }
+                _ => {}
+            }
+        }
+        if depth == 0 || lines_taken >= MAX_REF_SNIPPET_LINES {
+            break;
+        }
+        let Some(next_raw) = lines.get(start_idx + lines_taken) else {
+            break;
+        };
+        let next_trim = next_raw.trim();
+        lines_taken += 1;
+        if next_trim.is_empty() {
+            continue;
+        }
+        if !combined.ends_with('(')
+            && !combined.ends_with('[')
+            && !next_trim.starts_with(')')
+            && !next_trim.starts_with(']')
+        {
+            combined.push(' ');
+        }
+        combined.push_str(next_trim);
+        if combined.len() >= MAX_REF_SNIPPET_BYTES {
+            break;
+        }
+    }
+
+    Some(truncate_utf8_with_ellipsis(
+        &combined,
+        MAX_REF_SNIPPET_BYTES,
+    ))
 }
 
 /// Compute a normalized XXH3-64 fingerprint (`xxh3:<16-hex-chars>`) for an already-sliced
@@ -1051,5 +1510,120 @@ mod tests {
         assert!(!is_bitmask_macro_body("0.5 * REAGENTS_METABOLISM"));
         assert!(!is_bitmask_macro_body("BASE - 1"));
         assert!(!is_bitmask_macro_body("REAGENTS_EFFECT_MULTIPLIER"));
+    }
+
+    #[test]
+    fn extracts_long_multiline_var_raw_expr_without_truncation() {
+        let mut src = String::from("var/list/traits = list(\n");
+        for i in 1..=26 {
+            src.push_str(&format!("\tTRAIT_{i},\n"));
+        }
+        src.push_str(")\n");
+        let lex = LexedSource::new(src);
+        let expr = extract_var_raw_expr_in_lex(&lex, 1).expect("expected raw expr");
+        assert!(expr.contains("TRAIT_1,"));
+        assert!(expr.contains("TRAIT_26,"));
+        assert!(expr.ends_with(')'));
+        assert!(!expr.ends_with("..."));
+    }
+
+    #[test]
+    fn marks_var_raw_expr_ellipsis_when_exceeding_line_cap() {
+        let mut src = String::from("var/list/huge = list(\n");
+        for i in 1..=210 {
+            src.push_str(&format!("\tITEM_{i},\n"));
+        }
+        src.push_str(")\n");
+        let lex = LexedSource::new(src);
+        let expr = extract_var_raw_expr_in_lex(&lex, 1).expect("expected raw expr");
+        assert!(expr.ends_with("..."));
+        assert!(expr.len() <= MAX_VAR_RAW_EXPR_BYTES);
+    }
+
+    #[test]
+    fn evaluates_static_macro_expressions() {
+        let defs: HashMap<&str, &str> = HashMap::from([
+            ("FLAG_A", "(1<<0)"),
+            ("FLAG_B", "(1<<2)"),
+            ("FLAG_AB", "FLAG_A | FLAG_B"),
+            ("BASE", "10"),
+            ("HALF_BASE", "BASE / 2"),
+            ("THIRD_BASE", "BASE / 3"),
+            ("CYCLE_A", "CYCLE_B"),
+            ("CYCLE_B", "CYCLE_A"),
+            ("FN_LIKE", "x + 1"),
+        ]);
+        let mut lookup = |name: &str| defs.get(name).map(|s| (*s).to_owned());
+
+        assert_eq!(
+            eval_macro_expr("\"noblood\"", &mut lookup),
+            Some(MacroEvalValue::Str("noblood".to_owned()))
+        );
+        assert_eq!(
+            eval_macro_expr("\"foo\" + \"bar\"", &mut lookup),
+            Some(MacroEvalValue::Str("foobar".to_owned()))
+        );
+        assert_eq!(
+            eval_macro_expr("0x00FF", &mut lookup),
+            Some(MacroEvalValue::Int(255))
+        );
+        assert_eq!(
+            eval_macro_expr("FLAG_AB", &mut lookup),
+            Some(MacroEvalValue::Int(5))
+        );
+        assert_eq!(
+            eval_macro_expr("HALF_BASE", &mut lookup),
+            Some(MacroEvalValue::Int(5))
+        );
+        assert_eq!(
+            eval_macro_expr("THIRD_BASE", &mut lookup),
+            Some(MacroEvalValue::Float(10.0 / 3.0))
+        );
+        assert_eq!(
+            eval_macro_expr("0.1", &mut lookup),
+            Some(MacroEvalValue::Float(0.1))
+        );
+        assert_eq!(
+            eval_macro_expr("TRUE", &mut lookup),
+            Some(MacroEvalValue::Int(1))
+        );
+        assert_eq!(
+            eval_macro_expr("FALSE", &mut lookup),
+            Some(MacroEvalValue::Int(0))
+        );
+        assert_eq!(
+            eval_macro_expr("~(1<<0) & 0x0F", &mut lookup),
+            Some(MacroEvalValue::Int(14))
+        );
+        assert_eq!(
+            eval_macro_expr("!0", &mut lookup),
+            Some(MacroEvalValue::Int(1))
+        );
+        assert_eq!(eval_macro_expr("CYCLE_A", &mut lookup), None);
+        assert_eq!(eval_macro_expr("UNKNOWN_MACRO", &mut lookup), None);
+        assert_eq!(eval_macro_expr("some_proc(1)", &mut lookup), None);
+        assert_eq!(eval_macro_expr("1 << 64", &mut lookup), None);
+        assert_eq!(eval_macro_expr("1 / 0", &mut lookup), None);
+    }
+
+    #[test]
+    fn extracts_single_and_multiline_ref_snippets() {
+        let src = indoc! {"
+            /mob/proc/foo()
+                adjust_tox_loss(5, forced = TRUE)
+                adjust_tox_loss(
+                    amount = 10,
+                    forced = TRUE,
+                )
+        "};
+        assert_eq!(
+            extract_ref_snippet_from_source(src, 2).as_deref(),
+            Some("adjust_tox_loss(5, forced = TRUE)")
+        );
+        assert_eq!(
+            extract_ref_snippet_from_source(src, 3).as_deref(),
+            Some("adjust_tox_loss(amount = 10, forced = TRUE,)")
+        );
+        assert_eq!(extract_ref_snippet_from_source(src, 0), None);
     }
 }

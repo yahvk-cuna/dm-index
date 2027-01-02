@@ -232,6 +232,7 @@ fn run() -> Result<()> {
             targets,
             inherited,
             include_root,
+            vars,
             no_vars,
             no_procs,
         } => cmd_type(
@@ -240,6 +241,7 @@ fn run() -> Result<()> {
             targets,
             *inherited,
             *include_root,
+            vars,
             *no_vars,
             *no_procs,
         )?,
@@ -269,9 +271,12 @@ fn run() -> Result<()> {
         )?,
         Command::Macro { names, depth } => cmd_macro(&conn, &opts, names, *depth)?,
         Command::Get { symbols } => cmd_get(&conn, &opts, symbols)?,
-        Command::Refs { symbol, kind, file } => {
-            cmd_refs(&conn, &opts, symbol, *kind, file.as_deref())?
-        }
+        Command::Refs {
+            symbol,
+            kind,
+            file,
+            snippet,
+        } => cmd_refs(&conn, &opts, symbol, *kind, file.as_deref(), *snippet)?,
         Command::Children { type_path, depth } => cmd_children(&conn, &opts, type_path, *depth)?,
         Command::Sql { query, schema } => cmd_sql(&conn, &opts, query.as_deref(), *schema)?,
     };
