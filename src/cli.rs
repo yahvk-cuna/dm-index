@@ -241,6 +241,36 @@ pub enum Command {
         #[command(subcommand)]
         action: CacheCommand,
     },
+
+    /// Print output schemas for `--json` commands (compact TypeScript-style by default)
+    ///
+    /// Pass `--json` to emit standard JSON Schema (Draft 2020-12) for validators/tooling.
+    /// Never requires or builds a DM index and ignores `--max-tokens`.
+    /// Omit COMMAND to print schemas covering all commands.
+    Schema {
+        /// Command whose `--json` output schema to print
+        #[arg(value_enum)]
+        command: Option<SchemaTarget>,
+    },
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+pub enum SchemaTarget {
+    Index,
+    Status,
+    Find,
+    File,
+    Type,
+    Proc,
+    Macro,
+    Get,
+    Refs,
+    Children,
+    Sql,
+    SqlSchema,
+    CacheLs,
+    CachePrune,
+    CacheClear,
 }
 
 #[derive(Subcommand, Debug)]

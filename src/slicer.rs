@@ -5,6 +5,7 @@ use std::sync::OnceLock;
 use dm::Token;
 use dm::lexer::{Punctuation, Token};
 use dreammaker as dm;
+use schemars::JsonSchema;
 use serde::Serialize;
 use xxhash_rust::xxh3::xxh3_64;
 
@@ -804,7 +805,7 @@ pub fn extract_var_raw_expr_in_lex(lex: &LexedSource, line_1based: usize) -> Opt
 }
 
 /// Statically evaluated scalar value for an object-like `#define` macro.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 #[serde(untagged)]
 pub enum MacroEvalValue {
     Int(i64),

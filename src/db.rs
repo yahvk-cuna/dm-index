@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context as _, Result};
 use humansize::{BINARY, format_size};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use schemars::JsonSchema;
 use serde::Serialize;
 use xxhash_rust::xxh3::xxh3_64;
 
@@ -454,7 +455,7 @@ pub fn create_indexes(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum CacheEntryStatus {
     Ok,
@@ -476,7 +477,7 @@ impl CacheEntryStatus {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct CacheEntry {
     pub path: String,
     pub file: String,
@@ -489,29 +490,29 @@ pub struct CacheEntry {
     pub mtime_secs: u64,
 }
 
-#[derive(Debug, Serialize)]
-struct CacheLsJson {
-    cache_dir: String,
-    total_files: usize,
-    total_bytes: u64,
-    entries: Vec<CacheEntry>,
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CacheLsJson {
+    pub cache_dir: String,
+    pub total_files: usize,
+    pub total_bytes: u64,
+    pub entries: Vec<CacheEntry>,
 }
 
-#[derive(Debug, Serialize)]
-struct CacheRemovedItem {
-    path: String,
-    file: String,
-    reason: &'static str,
-    bytes: u64,
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CacheRemovedItem {
+    pub path: String,
+    pub file: String,
+    pub reason: &'static str,
+    pub bytes: u64,
 }
 
-#[derive(Debug, Serialize)]
-struct CacheCleanJson {
-    cache_dir: String,
-    dry_run: bool,
-    removed_files: usize,
-    reclaimed_bytes: u64,
-    removed: Vec<CacheRemovedItem>,
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CacheCleanJson {
+    pub cache_dir: String,
+    pub dry_run: bool,
+    pub removed_files: usize,
+    pub reclaimed_bytes: u64,
+    pub removed: Vec<CacheRemovedItem>,
 }
 
 fn is_managed_tmp(name: &str) -> bool {

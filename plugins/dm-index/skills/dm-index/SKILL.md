@@ -16,7 +16,7 @@ Global flags (anywhere in command):
 - `--root <DIR>` (default `.`)
 - `--max-tokens <N>` (default `2000` for text, `0` = unlimited for `--json` unless explicitly passed)
 - `--fold-macro <NAME>` (repeatable, e.g. `LANG`)
-- `--json`: compact JSON output. Use only when piping output into a script; do not use it when reading results yourself (plain text is more token-efficient).
+- `--json`: compact JSON output. Use only when piping output into a script; do not use it when reading results yourself (plain text is more token-efficient). Run `dm-index schema <cmd>` (compact TS-style; add `--json` for Draft 2020-12 JSON Schema) before writing parsing scripts.
 
 Run `dm-index --help` or `dm-index <cmd> --help` when you need:
 - non-default `.dme` / index path or strict no-rebuild (`--dme`, `--db`, `--no-auto-index`)
@@ -38,7 +38,7 @@ Run `dm-index --help` or `dm-index <cmd> --help` when you need:
 - `refs <symbol> [--kind type|proc|macro|var] [--file <SUBSTR>] [--snippet]` — Find references to a type, proc, macro/signal (`COMSIG_*`), or member var (`--snippet` / `--code` appends the call-site line or multi-line call expression). Exact matches use full paths for types (`/type/path`) and bare names for `proc`/`var`; qualified member paths (`/type/var`, `/type.var`, `/type/proc/name`, `/type/var/name`, `/proc/name`, `/var/name`) automatically resolve to bare-name references ranked by relevance (`hierarchy` / `co-ref` / `other`) plus subtype `var` overrides. Narrow with `--kind` / `--file`.
 - `children <type_path> [--depth N]` — List subtypes in DFS order.
 - `file <path>` — Single-file outline of macros, types, and procs with line ranges.
-- `status` / `index [--force]` / `cache <ls|prune|clear>` / `sql [query] [--schema]` — Index diagnostics, cache cleanup, and read-only SQL queries (run `<cmd> --help` for details).
+- `status` / `index [--force]` / `cache <ls|prune|clear>` / `sql [query] [--schema]` / `schema [command]` — Index diagnostics, cache cleanup, read-only SQL queries, and `--json` output schemas (compact TS-style by default; `--json` for Draft 2020-12 JSON Schema; run `<cmd> --help` for details).
 
 ## Recommended Query Patterns
 

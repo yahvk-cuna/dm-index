@@ -7,6 +7,7 @@ use rusqlite::{
     Connection, OptionalExtension, params,
     types::{Value, ValueRef},
 };
+use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::cli::{MacroMode, RefKind, SymbolKind};
@@ -39,22 +40,22 @@ fn escape_like(s: &str) -> String {
     out
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, JsonSchema, Clone)]
 pub struct AmbiguousEntry {
     pub target: String,
     pub candidates: Vec<String>,
 }
 
-#[derive(Serialize)]
-struct JsonEnvelope<T: Serialize> {
-    truncated: bool,
-    total: usize,
-    shown: usize,
-    items: Vec<T>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    ambiguous: Vec<AmbiguousEntry>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    missing: Vec<String>,
+#[derive(Serialize, JsonSchema)]
+pub struct JsonEnvelope<T: Serialize> {
+    pub truncated: bool,
+    pub total: usize,
+    pub shown: usize,
+    pub items: Vec<T>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ambiguous: Vec<AmbiguousEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
 }
 
 fn pack_json_items<T: Serialize>(items: Vec<T>, max_tokens: usize) -> Result<String> {
@@ -116,7 +117,7 @@ fn pack_json_items_with_meta<T: Serialize>(
     Ok(s)
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, JsonSchema)]
 pub struct IndexStatusJson {
     pub db: String,
     pub dme: String,
@@ -225,15 +226,15 @@ pub fn cmd_status(
     ))
 }
 
-#[derive(Serialize)]
-struct FindRow {
-    kind: String,
-    name: String,
-    path: String,
-    file: String,
-    line: Option<i64>,
+#[derive(Serialize, JsonSchema)]
+pub struct FindRow {
+    pub kind: String,
+    pub name: String,
+    pub path: String,
+    pub file: String,
+    pub line: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    var_type: Option<String>,
+    pub var_type: Option<String>,
 }
 
 pub fn cmd_find(
@@ -687,6 +688,36 @@ pub fn cmd_find(
     Ok(budget.finish("narrow with --kind type|proc|macro|var or --file <substr>"))
 }
 
+#[derive(Serialize, JsonSchema)]
+pub struct FileProcItem {
+    pub owner: String,
+    pub name: String,
+    pub is_verb: bool,
+    pub params: String,
+    pub line_start: i64,
+    pub line_end: i64,
+    pub loc: i64,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct FileMacroItem {
+    pub name: String,
+    pub params: Option<String>,
+    pub body: String,
+    pub line: Option<i64>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct FileOutline {
+    pub file: String,
+    pub truncated: bool,
+    pub total: usize,
+    pub shown: usize,
+    pub types: Vec<(String, Option<i64>)>,
+    pub procs: Vec<FileProcItem>,
+    pub macros: Vec<FileMacroItem>,
+}
+
 pub fn cmd_file(conn: &Connection, opts: &QueryOpts, raw_path: &str) -> Result<String> {
     let norm = normalize_rel_path(raw_path);
     let file_row: Option<(i64, String)> = conn
@@ -744,34 +775,6 @@ pub fn cmd_file(conn: &Connection, opts: &QueryOpts, raw_path: &str) -> Result<S
             }
         }
     };
-
-    #[derive(Serialize)]
-    struct FileProcItem {
-        owner: String,
-        name: String,
-        is_verb: bool,
-        params: String,
-        line_start: i64,
-        line_end: i64,
-        loc: i64,
-    }
-    #[derive(Serialize)]
-    struct FileMacroItem {
-        name: String,
-        params: Option<String>,
-        body: String,
-        line: Option<i64>,
-    }
-    #[derive(Serialize)]
-    struct FileOutline {
-        file: String,
-        truncated: bool,
-        total: usize,
-        shown: usize,
-        types: Vec<(String, Option<i64>)>,
-        procs: Vec<FileProcItem>,
-        macros: Vec<FileMacroItem>,
-    }
 
     let mut stmt_types =
         conn.prepare("SELECT path, line FROM types WHERE file_id = ?1 ORDER BY line, path")?;
@@ -967,38 +970,38 @@ fn resolve_type_paths(conn: &Connection, target: &str) -> Result<Vec<String>> {
     Ok(sub_matches)
 }
 
-#[derive(Serialize, Clone)]
-struct VarEntry {
-    name: String,
-    owner: String,
-    var_type: Option<String>,
-    const_value: Option<String>,
-    raw_expr: Option<String>,
-    file: Option<String>,
-    line: Option<i64>,
-    is_decl: bool,
+#[derive(Serialize, JsonSchema, Clone)]
+pub struct VarEntry {
+    pub name: String,
+    pub owner: String,
+    pub var_type: Option<String>,
+    pub const_value: Option<String>,
+    pub raw_expr: Option<String>,
+    pub file: Option<String>,
+    pub line: Option<i64>,
+    pub is_decl: bool,
 }
 
-#[derive(Serialize, Clone)]
-struct TypeProcSummary {
-    owner: String,
-    name: String,
-    is_verb: bool,
-    params: String,
-    file: String,
-    line_start: i64,
-    line_end: i64,
-    override_count: usize,
+#[derive(Serialize, JsonSchema, Clone)]
+pub struct TypeProcSummary {
+    pub owner: String,
+    pub name: String,
+    pub is_verb: bool,
+    pub params: String,
+    pub file: String,
+    pub line_start: i64,
+    pub line_end: i64,
+    pub override_count: usize,
 }
 
-#[derive(Serialize)]
-struct TypeReport {
-    path: String,
-    ancestors: Vec<String>,
-    defined_at: Option<String>,
-    override_files: Vec<String>,
-    vars: Vec<VarEntry>,
-    procs: Vec<TypeProcSummary>,
+#[derive(Serialize, JsonSchema)]
+pub struct TypeReport {
+    pub path: String,
+    pub ancestors: Vec<String>,
+    pub defined_at: Option<String>,
+    pub override_files: Vec<String>,
+    pub vars: Vec<VarEntry>,
+    pub procs: Vec<TypeProcSummary>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1325,45 +1328,45 @@ fn is_zero(v: &usize) -> bool {
     *v == 0
 }
 
-#[derive(Serialize)]
-struct ProcOutputItem {
-    owner: String,
-    name: String,
-    is_verb: bool,
-    params: String,
-    file: String,
-    line_start: i64,
-    line_end: i64,
-    override_index: i64,
-    has_parent_call: bool,
-    parent_def: Option<String>,
+#[derive(Serialize, JsonSchema)]
+pub struct ProcOutputItem {
+    pub owner: String,
+    pub name: String,
+    pub is_verb: bool,
+    pub params: String,
+    pub file: String,
+    pub line_start: i64,
+    pub line_end: i64,
+    pub override_index: i64,
+    pub has_parent_call: bool,
+    pub parent_def: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    hash: Option<String>,
-    code: Option<String>,
-    macros: Vec<MacroSummary>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    vars: Vec<ResolvedVar>,
-    #[serde(skip_serializing_if = "is_zero")]
-    omitted_macros: usize,
+    pub hash: Option<String>,
+    pub code: Option<String>,
+    pub macros: Vec<MacroSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vars: Vec<ResolvedVar>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub omitted_macros: usize,
     #[serde(skip)]
     omitted_macro_names: Vec<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
-struct ResolvedVar {
-    symbol: String,
-    owner_path: String,
-    name: String,
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct ResolvedVar {
+    pub symbol: String,
+    pub owner_path: String,
+    pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    var_type: Option<String>,
+    pub var_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    const_value: Option<String>,
+    pub const_value: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    raw_expr: Option<String>,
+    pub raw_expr: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    file: Option<String>,
+    pub file: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    line: Option<i64>,
+    pub line: Option<i64>,
 }
 
 fn normalize_var_type_path(conn: &Connection, raw: &str) -> Option<String> {
@@ -1567,14 +1570,14 @@ fn collect_footer_vars_from_texts<'a>(
     Ok(out)
 }
 
-#[derive(Serialize, Clone)]
-struct MacroSummary {
-    name: String,
-    params: Option<String>,
+#[derive(Serialize, JsonSchema, Clone)]
+pub struct MacroSummary {
+    pub name: String,
+    pub params: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    body: Option<String>,
-    file: Option<String>,
-    line: Option<i64>,
+    pub body: Option<String>,
+    pub file: Option<String>,
+    pub line: Option<i64>,
 }
 
 #[derive(Clone)]
@@ -2507,37 +2510,37 @@ fn build_proc_output_item(
     })
 }
 
+#[derive(Serialize, JsonSchema)]
+pub struct MacroOut {
+    pub name: String,
+    pub params: Option<String>,
+    pub body: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eval_value: Option<MacroEvalValue>,
+    pub file: Option<String>,
+    pub line: Option<i64>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct MacroJsonEnvelope {
+    pub truncated: bool,
+    pub total: usize,
+    pub shown: usize,
+    pub items: Vec<MacroOut>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expanded: Vec<MacroSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vars: Vec<ResolvedVar>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
+}
+
 pub fn cmd_macro(
     conn: &Connection,
     opts: &QueryOpts,
     names: &[String],
     depth: usize,
 ) -> Result<String> {
-    #[derive(Serialize)]
-    struct MacroOut {
-        name: String,
-        params: Option<String>,
-        body: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        eval_value: Option<MacroEvalValue>,
-        file: Option<String>,
-        line: Option<i64>,
-    }
-
-    #[derive(Serialize)]
-    struct MacroJsonEnvelope {
-        truncated: bool,
-        total: usize,
-        shown: usize,
-        items: Vec<MacroOut>,
-        #[serde(skip_serializing_if = "Vec::is_empty")]
-        expanded: Vec<MacroSummary>,
-        #[serde(skip_serializing_if = "Vec::is_empty")]
-        vars: Vec<ResolvedVar>,
-        #[serde(skip_serializing_if = "Vec::is_empty")]
-        missing: Vec<String>,
-    }
-
     let mut out = Vec::new();
     let mut missing = Vec::new();
     let mut seen_ids: HashSet<i64> = HashSet::new();
@@ -2824,6 +2827,37 @@ pub fn cmd_macro(
         }
     }
     Ok(budget.finish("increase --max-tokens or query fewer macros"))
+}
+
+#[derive(Serialize, JsonSchema)]
+#[allow(dead_code)]
+pub enum GetVarKind {
+    #[serde(rename = "var")]
+    Var,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct GetVarItem {
+    pub kind: GetVarKind,
+    #[serde(flatten)]
+    pub var: ResolvedVar,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(untagged)]
+#[allow(dead_code)]
+pub enum GetOutputItem {
+    Var(GetVarItem),
+    Type(JsonEnvelope<TypeReport>),
+    Proc(JsonEnvelope<ProcOutputItem>),
+    Macro(MacroJsonEnvelope),
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct GetJsonSchema {
+    pub items: Vec<GetOutputItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
 }
 
 pub fn cmd_get(conn: &Connection, opts: &QueryOpts, symbols: &[String]) -> Result<String> {
@@ -3323,6 +3357,22 @@ fn compact_var_override_value(const_value: Option<&str>, raw_expr: Option<&str>)
         .map(str::to_owned)
 }
 
+#[derive(Serialize, JsonSchema)]
+pub struct RefOut {
+    pub symbol: String,
+    pub kind: String,
+    pub file: String,
+    pub line: i64,
+    pub from_owner: Option<String>,
+    pub from_proc: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tier: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<String>,
+}
+
 pub fn cmd_refs(
     conn: &Connection,
     opts: &QueryOpts,
@@ -3336,22 +3386,6 @@ pub fn cmd_refs(
     let file_like = norm_file_filter
         .as_deref()
         .map(|f| format!("%{}%", escape_like(f)));
-
-    #[derive(Serialize)]
-    struct RefOut {
-        symbol: String,
-        kind: String,
-        file: String,
-        line: i64,
-        from_owner: Option<String>,
-        from_proc: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        tier: Option<&'static str>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        value: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        snippet: Option<String>,
-    }
 
     let populate_snippets = |rows: &mut [RefOut]| {
         if !snippet {
@@ -3709,6 +3743,14 @@ pub fn cmd_refs(
     Ok(budget.finish("narrow with --file <substr> or increase --max-tokens"))
 }
 
+#[derive(Serialize, JsonSchema)]
+pub struct ChildOut {
+    pub path: String,
+    pub depth: usize,
+    pub file: Option<String>,
+    pub line: Option<i64>,
+}
+
 pub fn cmd_children(
     conn: &Connection,
     opts: &QueryOpts,
@@ -3745,14 +3787,6 @@ pub fn cmd_children(
         ));
     }
     let root_path = resolved.into_iter().next().unwrap();
-
-    #[derive(Serialize)]
-    struct ChildOut {
-        path: String,
-        depth: usize,
-        file: Option<String>,
-        line: Option<i64>,
-    }
 
     let mut stmt = conn.prepare(
         "SELECT t.path, f.rel_path, t.line
@@ -3843,6 +3877,13 @@ fn value_ref_to_json(val: ValueRef<'_>) -> serde_json::Value {
     }
 }
 
+#[derive(Serialize, JsonSchema)]
+pub struct SchemaItem {
+    pub kind: String,
+    pub name: String,
+    pub sql: String,
+}
+
 pub fn cmd_sql(
     conn: &Connection,
     opts: &QueryOpts,
@@ -3850,12 +3891,6 @@ pub fn cmd_sql(
     schema: bool,
 ) -> Result<String> {
     if schema {
-        #[derive(Serialize)]
-        struct SchemaItem {
-            kind: String,
-            name: String,
-            sql: String,
-        }
         let mut stmt = conn.prepare(
             "SELECT type, name, sql
              FROM sqlite_master

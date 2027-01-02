@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `dm-index schema [COMMAND]` subcommand to print `--json` output schemas for every command (`index`, `status`, `find`, `file`, `type`, `proc`, `macro`, `get`, `refs`, `children`, `sql`, `sql-schema`, `cache-ls`, `cache-prune`, `cache-clear`), or all commands when `COMMAND` is omitted. Emits a compact TypeScript-style schema rendered from the `schemars` IR by default, and standard JSON Schema (Draft 2020-12) with `--json`.
+
 ## [0.3.0] - 2027-01-02
 
 ### Added

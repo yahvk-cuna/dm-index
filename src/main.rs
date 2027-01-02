@@ -3,6 +3,7 @@ mod db;
 mod format;
 mod indexer;
 mod query;
+mod schema;
 mod slicer;
 
 use std::process::ExitCode;
@@ -21,6 +22,7 @@ use crate::query::{
     IndexStatusJson, QueryOpts, cmd_children, cmd_file, cmd_find, cmd_get, cmd_macro, cmd_proc,
     cmd_refs, cmd_sql, cmd_status, cmd_type,
 };
+use crate::schema::cmd_schema;
 
 fn print_up_to_date(
     cli: &Cli,
@@ -44,6 +46,11 @@ fn print_up_to_date(
 
 fn run() -> Result<()> {
     let cli = Cli::parse();
+
+    if let Command::Schema { command } = &cli.command {
+        print!("{}", cmd_schema(*command, cli.json)?);
+        return Ok(());
+    }
 
     if let Command::Cache { action } = &cli.command {
         let output = match action {
@@ -219,7 +226,7 @@ fn run() -> Result<()> {
     };
 
     let output = match &cli.command {
-        Command::Index { .. } | Command::Cache { .. } => unreachable!(),
+        Command::Index { .. } | Command::Cache { .. } | Command::Schema { .. } => unreachable!(),
         Command::Status => cmd_status(&conn, &opts, &db_path, status_dme.as_deref())?,
         Command::Find {
             query,
