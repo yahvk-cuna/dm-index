@@ -18,7 +18,7 @@ Navigating large BYOND / SS13 codebases with plain text search (`grep` + `read_f
 - **Real DreamMaker parsing** — full `#include` / `#define` / `#ifdef` preprocessing, `ObjectTree` constant evaluation, and `.dme` load-order / `modular_*` override tracking via `dreammaker`.
 - **Precision proc slicing (`--code --with-parents`)** — extracts a proc body together with its `..()` parent chain and referenced `[macros]` footer, with comment stripping, configurable `--fold-macro` folding (e.g. i18n wrappers), and multi-line macro handling.
 - **Cross-cutting symbol queries** — fast SQLite + FTS5 lookups for fuzzy search (`find`), file outlines (`file`), subtype trees (`children`), effective types (`type`), batch macro lookup (`macro`), references (`refs` for signals, macros, types, procs, and member vars), and read-only `sql`.
-- **Agent-friendly output & auto-refreshing cache** — compact plain-text output by default (plus `--json`), `--max-tokens` budget guard (default `2000`), and automatic index rebuilds on git `HEAD` (or `.dme` mtime) changes.
+- **Agent-friendly output & auto-refreshing cache** — compact plain-text output by default (plus `--json`), `--max-tokens` budget guard (default `2000` for text, unlimited for `--json` unless explicitly set), and automatic index rebuilds on git `HEAD` (or `.dme` mtime) changes.
 
 ## Install
 

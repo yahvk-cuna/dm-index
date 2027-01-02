@@ -2,6 +2,8 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
 
+pub const DEFAULT_MAX_TOKENS: usize = 2000;
+
 #[derive(Parser, Debug)]
 #[command(
     name = "dm-index",
@@ -26,9 +28,9 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub json: bool,
 
-    /// Approximate token budget limit for query output (0 = unlimited)
-    #[arg(long, global = true, default_value_t = 2000)]
-    pub max_tokens: usize,
+    /// Approximate token budget limit for query output (default: 2000 for text, 0 = unlimited for --json)
+    #[arg(long, global = true)]
+    pub max_tokens: Option<usize>,
 
     /// Fail instead of automatically building/rebuilding stale index
     #[arg(long, global = true)]
@@ -302,6 +304,15 @@ pub enum SymbolKind {
     Var,
 }
 
+impl Cli {
+    /// Effective token budget: explicit `--max-tokens` always wins; otherwise
+    /// `--json` defaults to 0 (unlimited) and plain text defaults to `DEFAULT_MAX_TOKENS`.
+    pub fn effective_max_tokens(&self) -> usize {
+        self.max_tokens
+            .unwrap_or(if self.json { 0 } else { DEFAULT_MAX_TOKENS })
+    }
+}
+
 impl SymbolKind {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -310,5 +321,31 @@ impl SymbolKind {
             SymbolKind::Macro => "macro",
             SymbolKind::Var => "var",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_max_tokens_defaults_by_output_format() {
+        let text_default = Cli::parse_from(["dm-index", "status"]);
+        assert_eq!(text_default.effective_max_tokens(), DEFAULT_MAX_TOKENS);
+
+        let text_explicit = Cli::parse_from(["dm-index", "--max-tokens", "500", "status"]);
+        assert_eq!(text_explicit.effective_max_tokens(), 500);
+
+        let text_zero = Cli::parse_from(["dm-index", "--max-tokens", "0", "status"]);
+        assert_eq!(text_zero.effective_max_tokens(), 0);
+
+        let json_default = Cli::parse_from(["dm-index", "--json", "status"]);
+        assert_eq!(json_default.effective_max_tokens(), 0);
+
+        let json_explicit = Cli::parse_from(["dm-index", "--json", "--max-tokens", "60", "status"]);
+        assert_eq!(json_explicit.effective_max_tokens(), 60);
+
+        let json_zero = Cli::parse_from(["dm-index", "--json", "--max-tokens", "0", "status"]);
+        assert_eq!(json_zero.effective_max_tokens(), 0);
     }
 }

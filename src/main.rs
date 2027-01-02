@@ -32,7 +32,7 @@ fn print_up_to_date(
         let opts = QueryOpts {
             root: cli.root.as_path(),
             json: true,
-            max_tokens: cli.max_tokens,
+            max_tokens: cli.effective_max_tokens(),
             fold_macros: &cli.fold_macros,
         };
         print!("{}", cmd_status(&conn, &opts, db_path, expected_dme)?);
@@ -214,7 +214,7 @@ fn run() -> Result<()> {
     let opts = QueryOpts {
         root,
         json: cli.json,
-        max_tokens: cli.max_tokens,
+        max_tokens: cli.effective_max_tokens(),
         fold_macros: &cli.fold_macros,
     };
 

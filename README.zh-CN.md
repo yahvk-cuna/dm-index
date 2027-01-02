@@ -18,7 +18,7 @@
 - **真实的 DreamMaker 解析** — 依托 `dreammaker` 实现完整的 `#include` / `#define` / `#ifdef` 预处理、`ObjectTree` 常量求值，以及 `.dme` 加载顺位与 `modular_*` 覆写链追踪。
 - **精准 Proc 切片（`--code --with-parents`）** — 提取 proc 代码体的同时附上 `..()` 父类链和引用到的 `[macros]` 附录；支持默认去注释、通过 `--fold-macro` 折叠噪音宏（例如国际化包装宏）以及多行宏调用处理。
 - **跨文件符号查询** — 基于 SQLite + FTS5 提供高速查询：模糊搜索（`find`）、单文件大纲（`file`）、子类型树（`children`）、有效类型视图（`type`）、批量查宏（`macro`）、全量引用查找（`refs`，覆盖信号、宏、类型、proc 与成员 var）以及只读 `sql`。
-- **面向 Agent 的输出与自动刷新缓存** — 默认输出紧凑纯文本（同时支持 `--json`），内置 `--max-tokens` 预算护栏（默认 `2000`），并在 git `HEAD`（非 git 目录回退 `.dme` mtime）变化时自动重建索引。
+- **面向 Agent 的输出与自动刷新缓存** — 默认输出紧凑纯文本（同时支持 `--json`），内置 `--max-tokens` 预算护栏（文本默认 `2000`，`--json` 默认不限制除非显式传入），并在 git `HEAD`（非 git 目录回退 `.dme` mtime）变化时自动重建索引。
 
 ## 安装
 

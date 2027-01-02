@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `--snippet` (alias `--code`) flag in `refs` to attach the trimmed source line (joining unclosed multi-line call expressions) at each reference site.
 
 ### Changed
+- Default `--max-tokens` to `0` (unlimited) when `--json` is passed without an explicit `--max-tokens`; plain-text output still defaults to `2000`, and explicit `--max-tokens <N>` continues to apply in both modes.
 - Shard default cache files by the 12-character git `HEAD` commit prefix (`<repo>-<hash>-<head12>.sqlite`, falling back to `<repo>-<hash>.sqlite` outside git) so switching between indexed branches/commits reuses existing caches without rebuilding.
 - Automatically evict the least-recently-accessed default cache files beyond 3 entries per `(root, dme)` pair on index build; update cache `mtime` on cache hits (best-effort) so LRU tracking works even on `relatime`/`noatime` filesystems.
 

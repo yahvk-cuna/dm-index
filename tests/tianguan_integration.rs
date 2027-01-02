@@ -610,3 +610,45 @@ fn tianguan_ambiguous_symbols_and_conditional_macro_redefinition() {
     assert_eq!(defs[1]["body"], "600");
     assert_eq!(defs[1]["file"], tianguan_defs);
 }
+
+#[test]
+fn json_defaults_to_unlimited_max_tokens_unless_explicit() {
+    let repo = TempRepo::new("json_default_max_tokens");
+    let mut dm = String::from("/datum/item\n");
+    for i in 0..120 {
+        dm.push_str(&format!(
+            "/datum/item/widget_with_a_long_descriptive_name_{i:03}\n"
+        ));
+    }
+    repo.write_file("code/items.dm", &dm);
+    repo.write_dme("tgstation.dme", &["code/items.dm"]);
+
+    let db = repo.db_path();
+
+    // Plain text without --max-tokens truncates at the default 2000-token budget.
+    let text_out = run_ok(dm_index_cmd(repo.path(), &db).args(["children", "/datum/item"]));
+    assert!(
+        text_out.contains("[truncated:"),
+        "expected plain-text default budget truncation:\n{text_out}"
+    );
+
+    // --json without --max-tokens defaults to 0 (unlimited) and returns all 120 items.
+    let json_default =
+        run_json(dm_index_cmd(repo.path(), &db).args(["--json", "children", "/datum/item"]));
+    assert_eq!(json_default["truncated"], false);
+    assert_eq!(json_default["total"], 120);
+    assert_eq!(json_default["shown"], 120);
+    assert_eq!(json_default["items"].as_array().unwrap().len(), 120);
+
+    // Explicit --max-tokens still truncates in --json mode.
+    let json_limited = run_json(dm_index_cmd(repo.path(), &db).args([
+        "--json",
+        "--max-tokens",
+        "60",
+        "children",
+        "/datum/item",
+    ]));
+    assert_eq!(json_limited["truncated"], true);
+    assert_eq!(json_limited["total"], 120);
+    assert!(json_limited["items"].as_array().unwrap().len() < 120);
+}

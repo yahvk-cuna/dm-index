@@ -14,7 +14,7 @@ Use `dm-index` instead of `rg` + `read_file` loops in BYOND / SS13 DreamMaker (`
 
 Global flags (anywhere in command):
 - `--root <DIR>` (default `.`)
-- `--max-tokens <N>` (default `2000`, `0` = unlimited)
+- `--max-tokens <N>` (default `2000` for text, `0` = unlimited for `--json` unless explicitly passed)
 - `--fold-macro <NAME>` (repeatable, e.g. `LANG`)
 - `--json`: compact JSON output. Use only when piping output into a script; do not use it when reading results yourself (plain text is more token-efficient).
 
